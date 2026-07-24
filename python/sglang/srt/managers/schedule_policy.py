@@ -30,7 +30,7 @@ import random
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Union
+from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple, Union
 
 import torch
 
@@ -438,6 +438,101 @@ class AddReqResult(Enum):
     OTHER = auto()  # Other reasons to stop adding requests
 
 
+class _StandardFutureTokenPolicy:
+    """Default reservation: a candidate's future device cost is its
+    remaining ``max_new`` tokens."""
+
+    def future_tokens(self, total_seq_len: int, max_new: int, commit: bool) -> int:
+        return max_new
+
+    def admission_exhausted(self, total_seq_len: int, max_new: int) -> bool:
+        return False
+
+
+class _HiSparseV2FutureTokenPolicy:
+    """HiSparse V2 replacement for the standard policy above.
+
+    Returns the DEVICE-pool future-token reservation for a HiSparse V2
+    candidate
+    (fed into _update_prefill_budget against rem_total_tokens = device
+    available + evictable).
+
+    Predicted admission success → reserve ``temp_slot_tokens + max_new``
+    (the temp device buffer held for the request lifetime, allocated from the
+    regular device pool at admission, plus the request-owned decode
+    tail); predicted failure → the standard ``max_new``.
+
+    The expanded-page and host quotas consulted here are NOT what is
+    being reserved — they only PREDICT the coordinator's admission
+    outcome (indexer page allocator and host-capacity gate) to pick
+    between the two device reservations. They are same-round shadow
+    copies: ``commit=True`` depletes them so later candidates in this
+    round predict against the reduced balance; the REAL accounting
+    lives in the coordinator (page allocator, _reserved_host_tokens)
+    and is re-snapshotted into the next adder via
+    hisparse_v2_admit_probe. Gates use commit=False (read-only).
+    """
+
+    def __init__(
+        self,
+        page_size: int,
+        temp_slot_tokens: int,
+        expanded_pages_left: int,
+        host_tokens_left: int,
+        device_pool_tokens: int,
+    ):
+        self._page_size = page_size
+        self._temp_slot_tokens = temp_slot_tokens
+        self._expanded_left = expanded_pages_left
+        self._host_left = host_tokens_left
+        self._device_pool_tokens = device_pool_tokens
+
+    def _v2_infeasible(self, total_seq_len: int, max_new: int) -> bool:
+        """The candidate's V2 reservation cannot fit the device pool even
+        at full idle → it must be treated as standard.
+
+        The entry-side max_new clamp (init_req_max_new_tokens) only
+        guarantees the STANDARD budget fits the pool; reserving the extra
+        temp device buffer on top can push add_one_req's total past
+        rem_total_tokens forever (NO_TOKEN livelock on an idle system).
+        This mirrors runtime behavior: admit_request's temp-slot alloc
+        needs top_k free tokens while the request's prefix is still
+        locked, so such a request falls back to standard there anyway.
+        """
+        return (
+            total_seq_len + self._temp_slot_tokens + max_new + self._page_size
+            >= self._device_pool_tokens
+        )
+
+    def future_tokens(self, total_seq_len: int, max_new: int, commit: bool) -> int:
+        num_pages = total_seq_len // self._page_size
+        tree_len = num_pages * self._page_size
+        if (
+            num_pages <= 0
+            or num_pages > self._expanded_left
+            or tree_len > self._host_left
+            or self._v2_infeasible(total_seq_len, max_new)
+        ):
+            return max_new
+        if commit:
+            self._expanded_left -= num_pages
+            self._host_left -= tree_len
+        return self._temp_slot_tokens + max_new
+
+    def admission_exhausted(self, total_seq_len: int, max_new: int) -> bool:
+        num_pages = total_seq_len // self._page_size
+        if num_pages <= 0 or self._v2_infeasible(total_seq_len, max_new):
+            # Short prompt (< 1 page) or a pool-infeasible reservation:
+            # legitimately runs as a standard request, nothing exhausted —
+            # gating it on quotas would queue it for a wait that cannot
+            # help.
+            return False
+        return (
+            num_pages > self._expanded_left
+            or num_pages * self._page_size > self._host_left
+        )
+
+
 class PrefillAdder:
     def __init__(
         self,
@@ -456,12 +551,34 @@ class PrefillAdder:
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor] = None,
         dllm_config: Optional[DllmConfig] = None,
         waiting_queue_len: int = 0,
+        enable_hisparse_v2: bool = False,
+        hisparse_v2_admit_probe: Optional[Tuple[int, int, int, int]] = None,
     ):
         self.page_size = page_size
         self.tree_cache = tree_cache
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.running_batch = running_batch
         self.new_token_ratio = new_token_ratio
+        # Future-token reservation policy: HiSparse V2 predicts admission outcomes
+        # from the (temp_slot_tokens, expanded_pages, host_tokens) probe
+        # snapshot; everything else reserves the plain remaining max_new.
+        # All V2 budget specifics live in _HiSparseV2FutureTokenPolicy.
+        if enable_hisparse_v2 and hisparse_v2_admit_probe is not None:
+            (
+                temp_slot_tokens,
+                expanded_pages_left,
+                host_tokens_left,
+                device_pool_tokens,
+            ) = hisparse_v2_admit_probe
+            self._future_token_policy = _HiSparseV2FutureTokenPolicy(
+                page_size,
+                temp_slot_tokens,
+                expanded_pages_left,
+                host_tokens_left,
+                device_pool_tokens,
+            )
+        else:
+            self._future_token_policy = _StandardFutureTokenPolicy()
         self.rem_input_tokens = rem_input_tokens - num_mixed_decode_tokens
         self.rem_chunk_tokens = rem_chunk_tokens
         self.dllm_config = dllm_config
@@ -554,6 +671,9 @@ class PrefillAdder:
         self.rem_dllm_tokens = max_running_reqs * self.dllm_block_size
 
     def _get_running_request_total_token_offset(self, req: Req) -> int:
+        # HiSparse V2 note: even though an admitted prefix is evictable, the
+        # remaining decode tail is request-owned and non-evictable — it must
+        # stay reserved here like any standard request (else retract/OOM).
         return (
             min(
                 (req.sampling_params.max_new_tokens - len(req.output_ids)),
@@ -867,7 +987,13 @@ class PrefillAdder:
             0,
             req.extend_range.length,
             (
-                min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
+                # Final chunk: same probe/commit as the non-chunked path,
+                # so shadow quotas stay accurate for later candidates.
+                self._future_token_policy.future_tokens(
+                    len(req.full_untruncated_fill_ids),
+                    min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS),
+                    commit=True,
+                )
                 if not truncated
                 else 0
             ),
@@ -1034,7 +1160,25 @@ class PrefillAdder:
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - len(
             req.prefix_indices
         )
-        total_tokens = cand_extend_input_len + max_new + self.page_size
+        cand_future = self._future_token_policy.future_tokens(
+            len(req.full_untruncated_fill_ids), max_new, commit=False
+        )
+        # HiSparse V2: a candidate that cannot be V2-admitted (expanded
+        # pages / host quota exhausted) would run as a standard fallback,
+        # pinning its whole prefix on device for its lifetime and starving
+        # every V2 request of eviction headroom. Keep it queued until
+        # quotas free up (batch_is_full is reset every pass, so it is
+        # retried) — unless the system is otherwise idle, where letting it
+        # run standard is the progress guarantee (e.g. a request larger
+        # than the whole expanded pool).
+        if self._future_token_policy.admission_exhausted(
+            len(req.full_untruncated_fill_ids), max_new
+        ) and (
+            len(self.can_run_list) > 0
+            or (self.running_batch is not None and self.running_batch.batch_size() > 0)
+        ):
+            return AddReqResult.OTHER
+        total_tokens = cand_extend_input_len + cand_future + self.page_size
         # Shared Mamba pool: fold the new mamba state's shared-gap cost into
         # `total_tokens` so both `rem_total_tokens` gates reflect the joint budget.
         total_tokens += self._mamba_gap_budget_for_req(req)
@@ -1148,9 +1292,13 @@ class PrefillAdder:
                 self._update_prefill_budget(
                     prefix_len,
                     input_tokens,
-                    min(
-                        req.sampling_params.max_new_tokens,
-                        CLIP_MAX_NEW_TOKENS,
+                    self._future_token_policy.future_tokens(
+                        len(req.full_untruncated_fill_ids),
+                        min(
+                            req.sampling_params.max_new_tokens,
+                            CLIP_MAX_NEW_TOKENS,
+                        ),
+                        commit=True,
                     ),
                     req.retracted_stain,
                     mamba_gap_reserve=self._mamba_gap_budget_for_req(req),
