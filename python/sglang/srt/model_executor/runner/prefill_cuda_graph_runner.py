@@ -68,7 +68,6 @@ from sglang.srt.model_executor.forward_batch_info import (
     PPProxyTensors,
     compute_local_num_token_non_padded,
     enable_num_token_non_padded,
-    get_required_capture_hidden_mode,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
@@ -687,6 +686,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         # tc_piecewise captures with ForwardMode.EXTEND and spec_info=None.
         if forward_batch.forward_mode.is_target_verify():
             return False
+        # ForwardBatch.init_new already folds spec requirements into this mode
+        # unless a speculative worker supplies an authoritative override.
+        if self.capture_hidden_mode < forward_batch.capture_hidden_mode:
+            return False
         # BCG-with-captured-metadata under DP attention: every rank must
         # have local tokens, and the batch must declare itself replayable.
         # These gates are no-ops for non-DP / non-opt-in paths because
@@ -1221,11 +1224,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
 
     def _validate_capture_hidden_mode(self, forward_batch: ForwardBatch) -> None:
-        required_capture_hidden_mode = get_required_capture_hidden_mode(
-            forward_batch.capture_hidden_mode,
-            forward_batch.spec_info,
-        )
-        if self.capture_hidden_mode < required_capture_hidden_mode:
+        if self.capture_hidden_mode < forward_batch.capture_hidden_mode:
             raise RuntimeError(
                 "The runtime hidden-state mode exceeds the fixed CUDA graph "
                 f"capture mode ({self.capture_hidden_mode.name})."
