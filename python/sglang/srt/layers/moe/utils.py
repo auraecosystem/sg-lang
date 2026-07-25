@@ -329,9 +329,9 @@ def initialize_moe_config(server_args: ServerArgs):
     )
     moe.deepep_mode = DeepEPMode(server_args.deepep_mode)
     moe.deepep_config = server_args.deepep_config or ""
-    moe.nccl_ep_mode = NcclEpMode(getattr(server_args, "nccl_ep_mode", "low_latency"))
+    moe.nccl_ep_mode = NcclEpMode(server_args.nccl_ep_mode)
     moe.nccl_ep_num_max_dispatch_tokens_per_rank = int(
-        getattr(server_args, "nccl_ep_num_max_dispatch_tokens_per_rank", 0) or 0
+        server_args.nccl_ep_num_max_dispatch_tokens_per_rank or 0
     )
     moe.tbo_enabled = server_args.enable_two_batch_overlap
     moe.sbo_enabled = server_args.enable_single_batch_overlap

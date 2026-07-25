@@ -6301,6 +6301,26 @@ class ServerArgs:
         # invoked here at the legacy write slots.
         run_post_process_pass(self, _a2a_fusion_adjustments)
 
+        # NCCL EP capability check + fallback — done EARLY so a fallback to
+        # 'deepep' flows through the deepep-specific blocks (ep_size adjustment,
+        # cuda-graph disable on normal mode) below. Falling back later would
+        # skip those adjustments.
+        if resolved_view(self).moe_a2a_backend == "nccl_ep":
+            from sglang.srt.layers.moe.token_dispatcher.nccl_ep import (
+                is_nccl_ep_available,
+                nccl_ep_capability_reason,
+            )
+
+            if not is_nccl_ep_available():
+                reason = nccl_ep_capability_reason()
+                fallback = "deepep" if _deepep_importable() else "none"
+                logger.warning(
+                    f"NCCL EP MoE requested but unavailable ({reason}); "
+                    f"falling back to moe_a2a_backend='{fallback}'. "
+                    f"Install nccl4py[cu13] on a CUDA13 + NCCL>=2.29 Hopper/Blackwell box."
+                )
+                self.moe_a2a_backend = fallback
+
         a2a_backend = resolved_view(self).moe_a2a_backend
         if self.enable_waterfill:
             self.enforce_shared_experts_fusion = True
@@ -6387,31 +6407,12 @@ class ServerArgs:
                 )
 
         if a2a_backend == "nccl_ep":
-            # Capability detection + graceful fallback. NCCL EP requires:
-            #   - nccl4py (nccl.ep) importable
-            #   - Hopper (sm_90) or Blackwell; CUDA 13; NCCL >= 2.29
-            # When unavailable, fall back to none (then deepep if usable) so the
-            # server still starts. cu12 builds cannot install nccl4py[cu13].
-            from sglang.srt.layers.moe.token_dispatcher.nccl_ep import (
-                is_nccl_ep_available,
-                nccl_ep_capability_reason,
+            logger.warning(
+                f"NCCL EP MoE is enabled. The expert parallel size is adjusted "
+                f"to be the same as the tensor parallel size[{self.tp_size}]. "
+                f"NCCL EP currently supports the low-latency (decode) path only; "
+                f"prefill falls through to DeepEP normal."
             )
-            if not is_nccl_ep_available():
-                reason = nccl_ep_capability_reason()
-                fallback = "deepep" if _deepep_importable() else "none"
-                logger.warning(
-                    f"NCCL EP MoE requested but unavailable ({reason}); "
-                    f"falling back to moe_a2a_backend='{fallback}'. "
-                    f"Install nccl4py[cu13] on a CUDA13 + NCCL>=2.29 Hopper/Blackwell box."
-                )
-                self.moe_a2a_backend = fallback
-            else:
-                logger.warning(
-                    f"NCCL EP MoE is enabled. The expert parallel size is adjusted "
-                    f"to be the same as the tensor parallel size[{self.tp_size}]. "
-                    f"NCCL EP currently supports the low-latency (decode) path only; "
-                    f"prefill falls through to DeepEP normal."
-                )
 
     def _required_mori_dispatch_tokens_per_rank(self) -> int:
         """Max tokens a single rank dispatches through MoRI in one forward."""

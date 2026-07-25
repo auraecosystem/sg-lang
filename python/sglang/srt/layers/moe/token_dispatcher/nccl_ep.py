@@ -64,20 +64,57 @@ _NCCL_EP_DEFAULT_MAX_DISPATCH_TOKENS_PER_RANK = 1024
 _NCCL_EP_FP8_GROUP_SIZE = 128
 
 
+def _nccl_runtime_version():
+    """Return the linked NCCL version as a (major, minor, patch) tuple, or None.
+
+    Prefers nccl4py's own version query (the actual library nccl4py loads, which
+    may differ from torch's bundled NCCL via LD_PRELOAD); falls back to torch.
+    """
+    try:
+        import nccl.core as nccl_core
+
+        get_ver = getattr(nccl_core, "get_version", None) or getattr(
+            nccl_core, "getVersion", None
+        )
+        if callable(get_ver):
+            v = get_ver()
+            if isinstance(v, tuple):
+                return v
+            if isinstance(v, int):
+                # nccl4py encodes as major*1000 + minor*100 + patch.
+                return (v // 1000, (v // 100) % 10, v % 100)
+            if isinstance(v, str):
+                return tuple(int(x) for x in v.split(".")[:3])
+    except Exception:
+        pass
+    try:
+        v = torch.cuda.nccl.version()
+        if isinstance(v, (tuple, list)):
+            return tuple(int(x) for x in v[:3])
+    except Exception:
+        pass
+    return None
+
+
 def is_nccl_ep_available() -> bool:
     """Whether nccl4py + NCCL >= 2.29 + Hopper/Blackwell are usable here.
 
-    Conservative: importability is the gating signal (the nccl4py wheel already
-    requires CUDA 13 and bundles NCCL). We additionally gate on arch below.
+    Checks importability, arch (sm_90+), AND the actual linked NCCL version
+    (>= 2.29, the ncclTeamRail symbol NCCL EP depends on). The version check is
+    load-bearing: a stale system NCCL shadowing nccl4py's bundled one via
+    LD_LIBRARY_PATH would otherwise pass the import gate and fail opaquely deep
+    in NCCL. Only device 0 is checked (homogeneous nodes assumed).
     """
     if importlib.util.find_spec("nccl.ep") is None:
         return False
     if not torch.cuda.is_available():
         return False
-    cc = torch.cuda.get_device_capability(0)[0]
-    if cc < 9:  # Hopper (sm_90) or Blackwell.
+    if torch.cuda.get_device_capability(0)[0] < 9:  # Hopper (sm_90) or Blackwell.
         return False
-    return True
+    ver = _nccl_runtime_version()
+    if ver is None:
+        return False
+    return (ver[0], ver[1]) >= (2, 29)
 
 
 def nccl_ep_capability_reason() -> str:
@@ -89,6 +126,11 @@ def nccl_ep_capability_reason() -> str:
     cc = torch.cuda.get_device_capability(0)[0]
     if cc < 9:
         return f"GPU arch sm_{cc}x not supported (need Hopper/Blackwell sm_90+)"
+    ver = _nccl_runtime_version()
+    if ver is None:
+        return "could not read NCCL version"
+    if (ver[0], ver[1]) < (2, 29):
+        return f"NCCL {'.'.join(map(str, ver))} < 2.29 (need Device API/GIN)"
     return "unknown"
 
 
@@ -264,6 +306,42 @@ class NcclEpDispatcher(BaseDispatcher):
         assert mode.is_low_latency(), "NCCL EP: only low_latency mode is implemented"
         self.mode = mode
 
+        # Fail fast on Blackwell + DeepGEMM-Blackwell: DeepEP LL emits UE8M0
+        # (power-of-two) scales when DEEPGEMM_BLACKWELL is set, while our
+        # Python-side post-quant emits plain float32 group scales. On the
+        # cutlass w4a8 consumer this would diverge from DeepEP numerically.
+        # Guard rather than silently mis-quantize; full Blackwell support is a
+        # follow-up. (Mirror DeepEP's flag choice if/when that lands.)
+        try:
+            from sglang.srt.layers import deep_gemm_wrapper
+
+            if getattr(deep_gemm_wrapper, "DEEPGEMM_BLACKWELL", False):
+                raise NotImplementedError(
+                    "NCCL EP LL fp8 post-quant emits float32 group scales, which diverge "
+                    "from DeepEP's UE8M0 scales when DEEPGEMM_BLACKWELL is set. Fall back "
+                    "to --moe-a2a-backend deepep on Blackwell for now (follow-up to "
+                    "match the UE8M0 flag)."
+                )
+        except ImportError:
+            pass  # deep_gemm_wrapper absent -> DeepGEMM-Blackwell path not active.
+
+        # Deterministic-inference guard: NCCL EP's bf16 wire + post-quant +
+        # LL reductions are not determinism-audited. Fail fast rather than
+        # silently produce non-reproducible results (full deterministic support
+        # is PR4b scope).
+        try:
+            from sglang.srt.runtime_context import get_exec
+
+            if get_exec().deterministic.enable_deterministic_inference:
+                raise NotImplementedError(
+                    "NCCL EP is not deterministic-inference-audited yet. Use "
+                    "--moe-a2a-backend deepep with --enable-deterministic-inference, "
+                    "or remove the flag (deterministic support tracked as a follow-up)."
+                )
+        except (ImportError, AttributeError):
+            pass  # exec flags not materialized yet; server_args post-processing
+            # already gates non-none A2A under deterministic mode in most resolvers.
+
         # Per-rank dispatch budget (Group-level fixed, review #4).
         budget = get_nccl_ep_num_max_dispatch_tokens_per_rank()
         if budget <= 0:
@@ -294,7 +372,6 @@ class NcclEpDispatcher(BaseDispatcher):
         )
 
         self.handle = None
-        self.stream = torch.cuda.Stream()
 
         # Lazily imported; fp8 quant is only needed when the downstream GEMM
         # consumes fp8 (w4afp8). For bf16-only models there is no LL compute
@@ -320,72 +397,95 @@ class NcclEpDispatcher(BaseDispatcher):
     # ---- single-shot dispatch/combine (PR1 path) ----
     def dispatch(self, hidden_states: torch.Tensor, topk_output: TopKOutput):
         nccl_ep = self._nccl_ep
-        topk_weights = topk_output.topk_weights
+        # NCCL EP combine requires topk_weights as float32 [T, topk].
+        topk_weights = topk_output.topk_weights.to(torch.float32)
         topk_ids = topk_output.topk_ids.to(torch.int64)
 
         t = hidden_states.shape[0]
+        # NOTE(PR4): under CUDA graph capture `t` is the fixed captured batch;
+        # this Python-level guard is capture-time only and cannot fire in replay.
         if t > self.num_max_dispatch_tokens_per_rank:
             raise ValueError(
                 f"NCCL EP: decode batch ({t}) exceeds per-rank dispatch budget "
                 f"{self.num_max_dispatch_tokens_per_rank} (nccl_ep.cc:3088 assert); "
-                f"increase SGLANG_NCCL_EP_NUM_MAX_DISPATCH_TOKENS_PER_RANK-equivalent "
-                f"server arg or reduce batch."
+                f"increase --nccl-ep-num-max-dispatch-tokens-per-rank or reduce batch."
             )
+
+        # Destroy any stale handle from a prior failed step (exception between
+        # dispatch and combine leaves self.handle orphaned). One slot per layer.
+        if self.handle is not None:
+            try:
+                self.handle.destroy()
+            except Exception:
+                pass
+            self.handle = None
 
         state = self.buffer
         E_local = self.num_local_experts
         H = self.hidden_size
         max_recv = state.max_recv_tokens_per_rank
 
-        with torch.cuda.stream(self.stream):
-            handle = state.group.create_handle(
-                layout=nccl_ep.Layout.EXPERT_MAJOR,
-                topk_idx=nccl_ep.Tensor(topk_ids),
-                config=nccl_ep.HandleConfig(),
-                stream=self.stream.cuda_stream,
-            )
-            self.handle = handle
+        # PR1 runs on the current (compute) stream: no private stream, no host
+        # sync. This avoids cross-stream tensor-lifetime hazards (recv buffers
+        # stream-tagged to a side stream being recycled early). Overlap via
+        # events + a side stream is PR4 scope.
+        stream = torch.cuda.current_stream()
 
-            recv_tokens = torch.zeros(
-                (E_local, max_recv, H),
-                dtype=torch.bfloat16,
-                device=hidden_states.device,
-            )
-            expert_counters = torch.zeros(
-                (E_local,), dtype=torch.int32, device=hidden_states.device
-            )
-            expert_offsets = torch.zeros(
-                (E_local + 1,), dtype=torch.int32, device=hidden_states.device
-            )
-            recv_total = torch.zeros(
-                (1,), dtype=torch.int32, device=hidden_states.device
-            )
+        handle = state.group.create_handle(
+            layout=nccl_ep.Layout.EXPERT_MAJOR,
+            topk_idx=nccl_ep.Tensor(topk_ids),
+            config=nccl_ep.HandleConfig(),
+            stream=stream.cuda_stream,
+        )
+        self.handle = handle
 
-            inputs = nccl_ep.DispatchInputs(tokens=nccl_ep.Tensor(hidden_states))
-            outputs = nccl_ep.DispatchOutputs(tokens=nccl_ep.Tensor(recv_tokens))
-            layout_info = nccl_ep.LayoutInfo(
-                expert_counters=nccl_ep.Tensor(expert_counters),
-                expert_offsets=nccl_ep.Tensor(expert_offsets),
-                recv_total_counter=nccl_ep.Tensor(recv_total),
-            )
-            handle.dispatch(
-                inputs,
-                outputs,
-                layout_info=layout_info,
-                config=nccl_ep.DispatchConfig(),
-                stream=self.stream.cuda_stream,
-            )
-        self.stream.synchronize()
+        # Recv buffers: 3D [E_local, max_recv, H] bf16 (EXPERT_MAJOR requires
+        # ndim==3, sizes[1]==max_recv_tokens_per_rank — nccl_ep.cc:2498-2500).
+        # PR4: hoist to static pre-allocated buffers on NcclEpBuffer for graph.
+        recv_tokens = torch.zeros(
+            (E_local, max_recv, H),
+            dtype=torch.bfloat16,
+            device=hidden_states.device,
+        )
+        # expert_counters = per-local-expert valid token count (the DeepEP
+        # `packed_recv_count` analog -> masked_m). expert_offsets/recv_total are
+        # required by the C LayoutInfo API but unused downstream (the w4a8 GEMM
+        # derives its own offsets from masked_m).
+        expert_counters = torch.zeros(
+            (E_local,), dtype=torch.int32, device=hidden_states.device
+        )
+        expert_offsets = torch.zeros(
+            (E_local + 1,), dtype=torch.int32, device=hidden_states.device
+        )
+        recv_total = torch.zeros(
+            (1,), dtype=torch.int32, device=hidden_states.device
+        )
+
+        inputs = nccl_ep.DispatchInputs(tokens=nccl_ep.Tensor(hidden_states))
+        outputs = nccl_ep.DispatchOutputs(tokens=nccl_ep.Tensor(recv_tokens))
+        layout_info = nccl_ep.LayoutInfo(
+            expert_counters=nccl_ep.Tensor(expert_counters),
+            expert_offsets=nccl_ep.Tensor(expert_offsets),
+            recv_total_counter=nccl_ep.Tensor(recv_total),
+        )
+        handle.dispatch(
+            inputs,
+            outputs,
+            layout_info=layout_info,
+            config=nccl_ep.DispatchConfig(),
+            stream=stream.cuda_stream,
+        )
 
         # bf16 -> fp8_e4m3 + per-token-group scale (block=128). This is the
         # *only* viable fp8 route: NCCL EP LL carries bf16 (fp8 wire is
         # NOT SUPPORTED), and apply_deepep_ll consumes fp8+scale. Pure pointwise
-        # quant => numerically identical to DeepEP's in-kernel quant.
+        # quant => numerically identical to DeepEP's in-kernel quant (modulo
+        # Blackwell UE8M0, guarded in __init__).
         hs_fp8, hs_scale = self._quantize_fp8(recv_tokens, expert_counters)
 
         # expected_m mirrors DeepEP LL (deepep.py:675-678): the upper bound on
-        # recv tokens per local expert. group_size here is the EP "group" (world
-        # size), matching DeepEP's buffer.group_size usage.
+        # recv tokens per local expert. self.world_size == DeepEP's
+        # buffer.group_size by construction (both use the EP group).
         expected_m = (
             hidden_states.shape[0] * self.world_size * topk_ids.shape[1]
             + self.num_experts
@@ -446,7 +546,8 @@ class NcclEpDispatcher(BaseDispatcher):
             (t, H), dtype=torch.bfloat16, device=expert_outputs.device
         )
 
-        with torch.cuda.stream(self.stream):
+        stream = torch.cuda.current_stream()
+        try:
             inputs = nccl_ep.CombineInputs(tokens=nccl_ep.Tensor(expert_outputs))
             outputs = nccl_ep.CombineOutputs(
                 tokens=nccl_ep.Tensor(combined),
@@ -456,14 +557,14 @@ class NcclEpDispatcher(BaseDispatcher):
                 inputs,
                 outputs,
                 config=nccl_ep.CombineConfig(),
-                stream=self.stream.cuda_stream,
+                stream=stream.cuda_stream,
             )
-        self.stream.synchronize()
-
-        if self.handle is not None:
-            try:
-                self.handle.destroy()
-            except Exception:
-                pass
-            self.handle = None
+        finally:
+            # Destroy the handle even if combine raises, so we never orphan it.
+            if self.handle is not None:
+                try:
+                    self.handle.destroy()
+                except Exception:
+                    pass
+                self.handle = None
         return combined

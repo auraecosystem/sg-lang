@@ -69,27 +69,53 @@ def probe_nccl_ep_api(rank):
 
 
 def get_external_comm(rank):
-    """Get sglang's ncclComm_t for the MoE-EP group (the comm we want nccl.ep to reuse)."""
+    """Get sglang's ncclComm_t for the MoE-EP group (the comm we want nccl.ep to reuse).
+
+    We deliberately build the EP GroupCoordinator directly via
+    parallel_state.init_model_parallel_group() over the full world, instead of
+    calling initialize_model_parallel(). The latter eagerly imports the sampler
+    -> logits_processor -> quantization.fp8_utils chain, which hard-requires
+    sgl_kernel (fp8_scaled_mm) and is entirely irrelevant to the comm-binding
+    probe. The GroupCoordinator produced here owns the SAME PyNcclCommunicator /
+    ncclComm_t that get_moe_ep_group() would expose in production, so the comm
+    handle we probe is the real sglang EP comm — just without the model-parallel
+    layer import baggage.
+    """
     import torch
     import torch.distributed as dist
     from sglang.srt.distributed import parallel_state as ps
 
     if not dist.is_initialized():
         dist.init_process_group(backend="nccl")
-    torch.cuda.set_device(rank % torch.cuda.device_count())
+    local_rank = rank % torch.cuda.device_count()
+    torch.cuda.set_device(local_rank)
 
-    # Minimal MP init: EP == TP == world here (2 ranks) is fine for a comm-binding probe.
     world = dist.get_world_size()
-    ps.init_distributed_environment(world_size=world, rank=rank, local_rank=rank % torch.cuda.device_count())
-    ps.initialize_model_parallel(tensor_model_parallel_size=world)
+    ps.init_distributed_environment(
+        world_size=world, rank=rank, local_rank=local_rank
+    )
 
-    ep_group = ps.get_moe_ep_group()
+    # Build a single EP group spanning the whole world (EP == world here).
+    # This is the production GroupCoordinator constructor path — same pynccl_comm.
+    ep_group = ps.init_model_parallel_group(
+        group_ranks=[list(range(world))],
+        local_rank=local_rank,
+        backend=dist.get_backend(),
+        group_name="moe_ep_spike",
+    )
     pynccl = ep_group.pynccl_comm
-    if pynccl is None or pynccl.disabled:
+    # NOTE: pynccl.disabled defaults to True after construction (it gates the
+    # all_reduce call path, enabled on-demand via change_state()). It does NOT
+    # mean the communicator is invalid. The real availability signal is
+    # `pynccl.available`, and `pynccl.comm` is a live ncclComm_t once
+    # ncclCommInitRank succeeded. We probe the comm handle regardless of the
+    # disabled (call-gating) flag.
+    if pynccl is None or not getattr(pynccl, "available", False):
         log(rank, "pynccl_comm unavailable (world_size==1 or missing NCCL). Cannot probe external comm.")
         return None
     comm = pynccl.comm  # ncclComm_t == ctypes.c_void_p
-    log(rank, "sglang EP comm handle (ncclComm_t c_void_p):", hex(comm.value if hasattr(comm, "value") else int(comm)))
+    log(rank, "sglang EP comm handle (ncclComm_t c_void_p):",
+        hex(comm.value if hasattr(comm, "value") else int(comm)))
     return comm
 
 
@@ -107,9 +133,57 @@ def try_create_ep_group(ep, comm, rank):
     # nccl.ep likely wraps ncclEpCreateGroup(ep_group*, ncclComm_t comm, &config).
     # The Python binding may take the comm as an int/c_void_p, or as a wrapper obj.
     algo = getattr(ep, "NCCL_EP_ALGO_LOW_LATENCY", None)
-    comm_int = comm.value if hasattr(comm, "value") else int(comm)
+
+    def make_group_config():
+        """Fill a minimal-but-valid GroupConfig.
+
+        Q2 result: GroupConfig exposes 12 fields, all defaulting to 0. The C
+        side (nccl_ep.cc:ncclEpCreateGroup) asserts num_experts > 0, so a
+        default-constructed config aborts. We set the minimum viable set for a
+        2-rank / 8-expert low-latency probe. These are placeholder sizing knobs
+        for the binding test, not production tuning.
+        """
+        return ep.GroupConfig(
+            num_experts=8,
+            max_dispatch_tokens_per_rank=128,
+            max_recv_tokens_per_rank=128,
+            max_token_bytes=8192,
+        )
+    # comm may be a ctypes.c_void_p (sglang path) or a nccl.core.Communicator (fallback path)
+    if hasattr(comm, "ptr"):
+        comm_obj = comm
+        comm_int = comm.ptr
+    elif hasattr(comm, "value"):
+        comm_obj = None
+        comm_int = comm.value
+    else:
+        comm_obj = None
+        comm_int = int(comm)
 
     attempts = []
+
+    # Attempt 0 (preferred): Group.create(comm, config) — the documented API.
+    if hasattr(ep, "Group") and hasattr(ep.Group, "create"):
+        try:
+            log(rank, "trying Group.create(comm, config) with external comm")
+            # Need a Communicator object for Group.create
+            if comm_obj is not None:
+                cfg = make_group_config()
+                grp = ep.Group.create(comm_obj, cfg)
+                attempts.append(("Group.create", "ACCEPTED", grp))
+                return "PASS"
+            else:
+                # Wrap raw ptr into a Communicator
+                import nccl.core as ncc
+                wrapped = ncc.Communicator(ptr=comm_int)
+                cfg = make_group_config()
+                grp = ep.Group.create(wrapped, cfg)
+                attempts.append(("Group.create(wrapped)", "ACCEPTED", grp))
+                return "PASS"
+        except TypeError as te:
+            attempts.append(("Group.create", f"signature-mismatch: {te}", None))
+        except Exception as ex:
+            attempts.append(("Group.create", f"error: {ex}", None))
 
     # Attempt A: a NCCLLibrary-style facade with a create_group(comm, ...) method.
     if hasattr(ep, "NCCLLibrary"):

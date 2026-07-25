@@ -370,7 +370,7 @@ class MoeFlags(_FlagGroupBase):
     # NCCL EP backend (LL decode path): the dispatch algorithm selected for the
     # nccl4py-backed EP all-to-all. Only LOW_LATENCY is implemented; the value
     # is a NcclEpMode enum (layers.moe.utils).
-    nccl_ep_mode: Any = None
+    nccl_ep_mode: Any = None  # NcclEpMode | None (typed Any to avoid import cycle)
     # Per-rank dispatch token budget for the NCCL EP group (Group-level fixed,
     # see nccl_ep.py). 0 means "not set, use the backend default".
     nccl_ep_num_max_dispatch_tokens_per_rank: int = 0
