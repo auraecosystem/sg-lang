@@ -41,35 +41,26 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
         "bfloat16",
     ], f"{server_args.kv_cache_dtype} is not supported for {model_arch}"
 
-    dsv4_decode_backend = envs.SGLANG_DSV4_ATTN_DECODE_BACKEND.get()
-    if dsv4_decode_backend not in ("auto", "flashmla", "trtllm_gen"):
-        raise ValueError(
-            f"Invalid SGLANG_DSV4_ATTN_DECODE_BACKEND={dsv4_decode_backend!r}; "
-            "expected 'auto', 'flashmla', or 'trtllm_gen'."
-        )
-    if dsv4_decode_backend == "trtllm_gen":
-        # Opt-in SM100 trtllm-gen decode + sparse varlen prefill on a uniform
-        # 512-dim FP8 KV cache. kv_cache_dtype stays fp8_e4m3; only the
-        # in-pool layout changes.
+    if server_args.dsv4_attn_backend == "trtllm":
+        from sglang.srt.utils.common import is_sm100_supported
+
         assert (
-            server_args.device == "cuda"
-        ), "SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen is CUDA (SM100) only."
+            server_args.device == "cuda" and is_sm100_supported()
+        ), "--dsv4-attn-backend trtllm requires an SM100/SM103 (Blackwell) GPU."
         assert server_args.kv_cache_dtype == "fp8_e4m3", (
-            "SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen requires "
-            f"kv_cache_dtype=fp8_e4m3, got {server_args.kv_cache_dtype}."
+            "--dsv4-attn-backend trtllm requires kv_cache_dtype=fp8_e4m3, "
+            f"got {server_args.kv_cache_dtype}."
         )
         assert server_args.speculative_algorithm is None, (
-            "SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen does not support "
-            "speculative decoding (MTP) yet."
+            "--dsv4-attn-backend trtllm does not support speculative "
+            "decoding (MTP) yet."
         )
-        assert not server_args.enable_hisparse, (
-            "SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen does not support "
-            "enable_hisparse (the hisparse c4 pool uses the packed layout)."
-        )
+        assert (
+            not server_args.enable_hisparse
+        ), "--dsv4-attn-backend trtllm does not support enable_hisparse."
         logger.info(
-            "DeepSeek V4 attention (decode + sparse prefill): trtllm-gen "
-            "uniform-FP8 path enabled "
-            "(SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen)."
+            "DeepSeek V4 attention: trtllm backend enabled "
+            "(uniform-FP8 KV pool, decode + sparse prefill)."
         )
 
     if server_args.max_running_requests is None:

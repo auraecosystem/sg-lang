@@ -46,12 +46,10 @@ from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
     SparsePrefillWorkspace,
 )
-from sglang.srt.layers.attention.dsv4.trtllm_gen_gate import (
-    use_trtllm_gen_dsv4_decode,
-)
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.server_args import get_global_server_args
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.utils import ceil_align
 from sglang.srt.utils.common import is_sm120_supported
@@ -70,22 +68,22 @@ SWA_WINDOW = 128
 C4_TOPK = 512
 PAGE_INDEX_ALIGNED_SIZE = 64
 
-# trtllm-gen decode workspace: one global zero-initialized int8 buffer,
+# trtllm decode workspace: one global zero-initialized int8 buffer,
 # allocated once and shared by all backend instances (same pattern as
 # trtllm_mla_backend.global_zero_init_workspace_buffer).
 _TRTLLM_GEN_WORKSPACE_SIZE_MB = 128
-_trtllm_gen_workspace_buffer: Optional[torch.Tensor] = None
+_trtllm_workspace_buffer_global: Optional[torch.Tensor] = None
 
 
-def _get_trtllm_gen_workspace_buffer(device: torch.device) -> torch.Tensor:
-    global _trtllm_gen_workspace_buffer
-    if _trtllm_gen_workspace_buffer is None:
-        _trtllm_gen_workspace_buffer = torch.zeros(
+def _get_trtllm_workspace_buffer(device: torch.device) -> torch.Tensor:
+    global _trtllm_workspace_buffer_global
+    if _trtllm_workspace_buffer_global is None:
+        _trtllm_workspace_buffer_global = torch.zeros(
             _TRTLLM_GEN_WORKSPACE_SIZE_MB * 1024 * 1024,
             dtype=torch.int8,
             device=device,
         )
-    return _trtllm_gen_workspace_buffer
+    return _trtllm_workspace_buffer_global
 
 
 def _get_logical_forward_mode(forward_batch: ForwardBatch) -> ForwardMode:
@@ -177,11 +175,9 @@ class DSV4AttnMetadata:
     c128_page_indices: Optional[torch.Tensor] = None
     c128_topk_lengths_clamp1: Optional[torch.Tensor] = None
 
-    # trtllm-gen (uniform-FP8) decode: preallocated combined sparse table
-    # [num_tokens, 128 + compressed_capacity] and total-lens [num_tokens],
-    # filled in place per layer inside the (possibly captured) forward — no
-    # torch.cat in the captured region. None for prefill-style metadata and
-    # when the trtllm-gen gate is off.
+    # trtllm decode: preallocated combined sparse table [num_tokens, 128 + compressed_capacity]
+    # and total-lens [num_tokens], filled in place per layer. None for
+    # prefill-style metadata and when the trtllm backend is off.
     trtllm_sparse_indices: Optional[torch.Tensor] = None
     trtllm_sparse_topk_lens: Optional[torch.Tensor] = None
 
@@ -255,7 +251,7 @@ class DSV4AttnMetadata:
             "c4_topk_lengths_raw",
             "c4_topk_lengths_clamp1",
             "c4_sparse_topk_lengths",
-            # trtllm-gen buffers are refilled in place by the per-layer
+            # trtllm buffers are refilled in place by the per-layer
             # forward; content-copy keeps the captured tensor objects alive.
             "trtllm_sparse_indices",
             "trtllm_sparse_topk_lens",
@@ -389,12 +385,13 @@ class DSV4AttnMetadata:
         self.c128_flashmla_metadata = _create_flashmla_metadata()
 
     def init_trtllm_sparse_buffers(self) -> None:
-        """Preallocate the trtllm-gen combined sparse table (CUDA-graph safe).
+        """Preallocate the trtllm combined sparse table.
 
         Capacity = 128 SWA slots + the widest compressed tier present in this
         metadata (c4 top-k and/or c128 page list, both already 64-aligned).
         The per-layer decode forward fills the buffers strictly in place.
         """
+
         num_tokens = self.seq_lens_casual.shape[0]
         compressed_widths = [0]
         if self.c4_sparse_page_indices is not None:
@@ -566,46 +563,37 @@ class DeepseekV4AttnBackend(
         self.online_c128_mtp = OnlineC128MTPController(self)
         self.sparse_prefill_workspace = SparsePrefillWorkspace(self.device)
 
-        # SM100 trtllm-gen decode on the uniform-FP8 pool
-        # (SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen).
-        self.trtllm_gen_decode: bool = use_trtllm_gen_dsv4_decode()
+        self.trtllm_attn: bool = get_global_server_args().dsv4_attn_backend == "trtllm"
         self.trtllm_workspace_buffer: Optional[torch.Tensor] = None
-        if self.trtllm_gen_decode:
-            assert self.token_to_kv_pool.uniform_fp8, (
-                "trtllm_gen decode backend requires the uniform-FP8 DSv4 KV "
-                "pool; the pool and backend gates must agree."
-            )
+        if self.trtllm_attn:
+            assert (
+                self.token_to_kv_pool.uniform_fp8
+            ), "the trtllm backend requires the uniform-FP8 DSv4 KV pool."
             assert model_runner.server_args.speculative_algorithm is None, (
-                "SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen does not support "
+                "--dsv4-attn-backend trtllm does not support "
                 "speculative decoding (MTP) yet."
             )
             assert not envs.SGLANG_OPT_USE_ONLINE_COMPRESS.get(), (
-                "SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen does not support "
+                "--dsv4-attn-backend trtllm does not support "
                 "SGLANG_OPT_USE_ONLINE_COMPRESS yet."
             )
-            # The trtllm-gen varlen prefill packs query tokens contiguously
-            # per request (cum_seq_lens_q); CP round-robin reindexing strides
-            # tokens across ranks and breaks that packing.
+            # The varlen prefill packs query tokens contiguously per request
+            # (cum_seq_lens_q); CP round-robin reindexing breaks that packing.
             assert get_parallel().attn_cp_size == 1, (
-                "SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen does not support "
+                "--dsv4-attn-backend trtllm does not support "
                 "context parallelism (attn_cp_size > 1) yet."
             )
-            self.trtllm_workspace_buffer = _get_trtllm_gen_workspace_buffer(self.device)
+            self.trtllm_workspace_buffer = _get_trtllm_workspace_buffer(self.device)
 
-        # In-graph metadata prep (raw->full recorded inside decode CUDA graph
-        # capture) corrupts a subset of batch rows at bs>1 replays on the
-        # trtllm-gen path: garbage decode output, GSM8K 0.88 vs 0.97 with
-        # host-side prep (B200, 2026-07-06; root cause of the interaction not
-        # yet isolated -- flashmla is unaffected by in-graph prep). Force
-        # host-side prep for trtllm_gen until the interaction is fixed.
+        # In-graph metadata prep corrupts CUDA-graph replays with trtllm backend
+        # on bs>1; WAR by forcing host-side prep.
         self._prep_in_cuda_graph: bool = (
-            envs.SGLANG_PREP_IN_CUDA_GRAPH.get() and not self.trtllm_gen_decode
+            envs.SGLANG_PREP_IN_CUDA_GRAPH.get() and not self.trtllm_attn
         )
-        if envs.SGLANG_PREP_IN_CUDA_GRAPH.get() and self.trtllm_gen_decode:
+        if envs.SGLANG_PREP_IN_CUDA_GRAPH.get() and self.trtllm_attn:
             logger.info(
-                "DSv4 trtllm_gen decode: forcing host-side metadata prep "
-                "(SGLANG_PREP_IN_CUDA_GRAPH ignored; in-graph prep corrupts "
-                "batched decode rows on this path)."
+                "DSv4 trtllm backend: forcing host-side metadata prep "
+                "(SGLANG_PREP_IN_CUDA_GRAPH ignored)."
             )
 
     def _move_to_device(self, x: List[int]) -> torch.Tensor:
@@ -1383,10 +1371,10 @@ class DeepseekV4AttnBackend(
         self, layer_id: int, swa_k: torch.Tensor, forward_batch: ForwardBatch
     ) -> None:
         swa_loc = self.get_swa_out_cache_loc(forward_batch)
-        # On the uniform-FP8 (trtllm-gen) pool the fused setter dispatches to
+        # On the uniform-FP8 (trtllm) pool the fused setter dispatches to
         # a plain e4m3 cast+scatter (swa_k is already normed + roped and the
         # per-tensor scale is 1.0).
-        if self.trtllm_gen_decode or envs.SGLANG_OPT_USE_FUSED_STORE_CACHE.get():
+        if self.trtllm_attn or envs.SGLANG_OPT_USE_FUSED_STORE_CACHE.get():
             self.token_to_kv_pool.set_swa_key_buffer_radix_fused(
                 layer_id=layer_id,
                 swa_loc=swa_loc,
@@ -1474,14 +1462,14 @@ class DeepseekV4AttnBackend(
             extra_indices = match_num_queries(extra_indices, value=-1)
             extra_topk_lengths = match_num_queries(extra_topk_lengths, value=1)
 
-            if self.trtllm_gen_decode:
-                # The uniform-FP8 pool is only readable by trtllm-gen; both
+            if self.trtllm_attn:
+                # The uniform-FP8 pool is only readable by the trtllm backend; both
                 # decode and sparse prefill route through the same kernel
                 # (prefill varlen). Any other mode (spec/verify) is gated off
                 # at __init__.
                 assert attn_sink is not None
                 if forward_batch.forward_mode.is_decode_or_idle():
-                    return self._forward_trtllm_gen_decode(
+                    return self._forward_trtllm_decode(
                         q=q,
                         layer=layer,
                         compress_ratio=compress_ratio,
@@ -1495,9 +1483,9 @@ class DeepseekV4AttnBackend(
                     "uniform-FP8 pool cannot be read by the packed FlashMLA "
                     f"kernels; unsupported forward mode "
                     f"{forward_batch.forward_mode} under "
-                    "SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen"
+                    "--dsv4-attn-backend trtllm"
                 )
-                return self._forward_trtllm_gen_prefill(
+                return self._forward_trtllm_prefill(
                     q=q,
                     layer=layer,
                     compress_ratio=compress_ratio,
@@ -1584,26 +1572,15 @@ class DeepseekV4AttnBackend(
         raise NotImplementedError("ragged attention")
 
     def _get_trtllm_bmm_scales(self, layer: RadixAttention) -> Tuple[float, float]:
-        """Host-float bmm scales for the trtllm-gen FP8 path.
+        """Fixed (bmm1, bmm2) = (softmax_scale, 1.0) as host floats.
 
-        Fixed per-tensor scales: q_scale = kv_scale = 1.0 (plan §4.6; the
-        RMSNorm'd MLA latent fits E4M3), so bmm1 = softmax_scale and
-        bmm2 = 1.0. A checkpoint kv-cache scale is deliberately NOT folded
-        in here: the uniform-FP8 store writes a plain e4m3 cast (scale 1.0),
-        so honoring ``k_scale_float`` on read only would corrupt outputs.
-        If a DSv4 checkpoint ever ships one, fold it into the store AND the
-        read together; until then fail loudly.
-
-        Host floats, NOT [1] fp32 device tensors: with tensor scales the
-        trtllm-gen split-KV softmax reduction rescales cross-CTA partials
-        with a host-side scale that defaults to 1.0 (FmhaReduction.cu reads
-        params.mScaleSoftmaxLog2, never the device pointer), which crushes
-        every KV partition whose local max is below the global max by
-        ~exp(-unscaled_logit_gap). Constants, so baking them into a captured
-        CUDA graph as kernel-launch constants is safe.
+        The kv dequant scale must be 1.0 because the uniform-FP8 store
+        quantizes at 1.0. We use host floats because tensor scales corrupt split-KV
+        reduction on flashinfer <0.6.13, and these are per-layer constants.
         """
+
         assert layer.k_scale_float is None or layer.k_scale_float == 1.0, (
-            "SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen stores KV with a "
+            "--dsv4-attn-backend trtllm stores KV with a "
             "fixed per-tensor scale of 1.0; a non-unit checkpoint kv-cache "
             f"scale (k_scale_float={layer.k_scale_float}) is not supported yet."
         )
@@ -1613,14 +1590,13 @@ class DeepseekV4AttnBackend(
         self, layer_id: int, compress_ratio: Literal[0, 4, 128]
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """HND paged views ``[pages, 1, page_size, 512]`` (e4m3) of the
-        uniform-FP8 SWA and compressed-tier pools for trtllm-gen.
+        uniform-FP8 SWA and compressed-tier pools.
 
-        The uniform pool has no per-page padding, so these views are exact.
-        For SWA-only (``compress_ratio == 0``) layers the trtllm-gen entry
-        point still requires a compressed cache tensor; pass the SWA pool
-        with zero compressed entries (cf. flashinfer
-        test_trtllm_gen_sparse_mla_dsv4 swa128).
+        The kernel requires a compressed cache tensor even for SWA-only
+        (``compress_ratio == 0``) layers; the SWA pool is passed there and
+        the compressed region stays fully masked via ``sparse_topk_lens``.
         """
+
         token_to_kv_pool = self.token_to_kv_pool
         swa_buf = token_to_kv_pool.get_swa_key_buffer_radix(layer_id)
         swa_page_size = token_to_kv_pool.swa_kv_pool.page_size
@@ -1635,7 +1611,7 @@ class DeepseekV4AttnBackend(
             )
         return swa_kv_cache, compressed_kv_cache
 
-    def _forward_trtllm_gen_decode(
+    def _forward_trtllm_decode(
         self,
         *,
         q: torch.Tensor,
@@ -1647,14 +1623,11 @@ class DeepseekV4AttnBackend(
         extra_indices: Optional[torch.Tensor],
         extra_topk_lengths: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """SM100 trtllm-gen sparse MLA decode on the uniform-FP8 pool.
+        """Sparse MLA decode via ``trtllm_batch_decode_sparse_mla_dsv4``.
 
-        Calls flashinfer's ``trtllm_batch_decode_sparse_mla_dsv4`` with a
-        uniform 512-dim e4m3 KV cache and an e4m3 query (per-tensor scale
-        1.0). The combined sparse table is a preallocated metadata buffer
-        (``init_trtllm_sparse_buffers``) filled strictly in place so decode
-        CUDA-graph capture/replay stays address-stable.
+        The combined sparse table lives in preallocated metadata buffers.
         """
+
         from flashinfer.mla import trtllm_batch_decode_sparse_mla_dsv4
 
         bs, num_heads, head_dim = q.shape
@@ -1663,22 +1636,19 @@ class DeepseekV4AttnBackend(
         sparse_indices = core_attn_metadata.trtllm_sparse_indices
         sparse_topk_lens = core_attn_metadata.trtllm_sparse_topk_lens
         assert sparse_indices is not None and sparse_topk_lens is not None, (
-            "trtllm-gen decode requires metadata built with "
+            "trtllm decode requires metadata built with "
             "init_trtllm_sparse_buffers (decode-mode DSV4AttnMetadata)"
         )
         if sparse_indices.shape[0] != bs:
-            # Mirror the flashmla path's match_num_queries tolerance for
-            # metadata built against a padded batch: slice down to the live
-            # query rows (views — the fills below stay in place).
+            # Metadata may be built against a padded batch; slice to the live
+            # rows (views -- the fills below stay in place).
             assert sparse_indices.shape[0] > bs, f"{sparse_indices.shape=} {bs=}"
             sparse_indices = sparse_indices[:bs]
             sparse_topk_lens = sparse_topk_lens[:bs]
         capacity = sparse_indices.shape[1]
 
-        # Fill the combined table in place: columns [0:128) = SWA physical
-        # token indices into the SWA pool, [128:) = compressed-tier indices
-        # into the c4/c128 pool, -1 = invalid. No torch.cat in the (possibly
-        # captured) region.
+        # Kernel index contract: columns [0:128) = SWA physical token
+        # indices, [128:) = compressed-tier indices, -1 = invalid.
         assert swa_page_indices.shape == (bs, SWA_WINDOW)
         sparse_indices[:, :SWA_WINDOW].copy_(swa_page_indices)
         if extra_indices is not None:
@@ -1688,8 +1658,8 @@ class DeepseekV4AttnBackend(
             sparse_indices[:, SWA_WINDOW : SWA_WINDOW + width].copy_(extra_indices)
             if SWA_WINDOW + width < capacity:
                 sparse_indices[:, SWA_WINDOW + width :].fill_(-1)
-            # Total lens include the fixed 128 SWA slots; SWA validity itself
-            # is governed by seq_lens inside the kernel.
+            # Lens include the fixed 128 SWA slots; SWA validity itself is
+            # derived from seq_lens inside the kernel.
             sparse_topk_lens.copy_(extra_topk_lengths)
             sparse_topk_lens.add_(SWA_WINDOW)
         else:
@@ -1702,9 +1672,8 @@ class DeepseekV4AttnBackend(
             layer.layer_id, compress_ratio
         )
 
-        # FP8 query: RoPE was already applied upstream (fused_q_norm_rope in
-        # _compute_q_b); with per-tensor scale 1.0 the quantization is a plain
-        # e4m3 cast (same recipe as trtllm_mla_backend._quantize_fp8_qkv).
+        # RoPE is already applied upstream; at per-tensor scale 1.0 the FP8
+        # quantization is a plain e4m3 cast.
         q_fp8 = q.to(torch.float8_e4m3fn).view(bs, 1, num_heads, 512)
 
         bmm1_scale, bmm2_scale = self._get_trtllm_bmm_scales(layer)
@@ -1731,7 +1700,7 @@ class DeepseekV4AttnBackend(
         )
         return out.view(bs, num_heads, 512)
 
-    def _forward_trtllm_gen_prefill(
+    def _forward_trtllm_prefill(
         self,
         *,
         q: torch.Tensor,
@@ -1743,32 +1712,17 @@ class DeepseekV4AttnBackend(
         extra_indices: Optional[torch.Tensor],
         extra_topk_lengths: Optional[torch.Tensor],
     ) -> torch.Tensor:
-        """SM100 trtllm-gen sparse MLA varlen prefill on the uniform-FP8 pool.
+        """Sparse MLA varlen prefill: the decode kernel driven with
+        multi-token queries (``cum_seq_lens_q``/``max_q_len``).
 
-        Same kernel call as decode, driven varlen: the query is the flattened
-        extend tokens (``[sum_q, heads, 512]`` e4m3 plus ``cum_seq_lens_q`` /
-        ``max_q_len``) and the sparse table is per query token — each token's
-        own last-128 SWA window (built causally by ``get_swa_page_indices``,
-        most-recent first, -1 beyond the prefix) in columns ``[0:128)`` and
-        its per-token compressed tier (c4 indexer top-k or c128 page list —
-        physical ``page*page_size + offset`` indices straight from the
-        indexer / compression metadata) in columns ``[128:)``. ``seq_lens``
-        carries the per-request TOTAL KV length including any cached prefix
-        (chunked prefill / cache-hit extends); the kernel derives each
-        token's causal SWA validity as
-        ``min(seq_len - q_len + q_idx + 1, 128)``, so no masks are built
-        here.
-
-        Prefill attention runs eagerly (at the breakable-cuda-graph break),
-        so buffers are allocated per call — no address-stability
-        requirements, unlike the decode branch.
-
-        Phase 4 note (perf): TensorRT-LLM routes short prefills through
-        dense attention and reserves the sparse kernel for long ones; for
-        now all sparse prefill goes through trtllm-gen when the flag is on.
-        The per-call combined-table allocation + copies are also perf-phase
-        candidates.
+        The sparse table has one row per query token: the token's own causal
+        SWA window in columns ``[0:128)`` and its compressed tier after.
+        ``seq_lens`` must be the per-request TOTAL KV length including any
+        cached prefix (chunked prefill / cache-hit extends); the kernel
+        derives each token's causal SWA validity from it, so no masks are
+        built here. Runs eagerly, so per-call allocations are fine.
         """
+
         from flashinfer.mla import trtllm_batch_decode_sparse_mla_dsv4
 
         assert q.ndim == 3, f"{q.shape=}"
@@ -2126,7 +2080,7 @@ class DeepseekV4AttnBackend(
         if need_compress:
             core_attn_metadata.init_compression_metadata()
             core_attn_metadata.init_flashmla_related(is_prefill=is_prefill)
-            if self.trtllm_gen_decode and not is_prefill:
+            if self.trtllm_attn and not is_prefill:
                 core_attn_metadata.init_trtllm_sparse_buffers()
         else:
             core_attn_metadata.c4_sparse_topk_lengths = None

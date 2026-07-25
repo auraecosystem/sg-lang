@@ -1,20 +1,18 @@
-"""DeepSeek-V4 uniform-FP8 trtllm-gen backend (SM100/B200 only).
+"""DeepSeek-V4 uniform-FP8 trtllm backend (SM100/SM103 Blackwell only).
 
-Validates SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen — DSv4 decode AND sparse
+Validates --dsv4-attn-backend trtllm — DSv4 decode and sparse
 varlen prefill through flashinfer's ``trtllm_batch_decode_sparse_mla_dsv4``
 on a uniform 512-dim FP8-e4m3 KV cache with an FP8 query — against the
 default packed-FP8 FlashMLA path:
 
 1. A short greedy-output baseline is collected from a FlashMLA server, then
-   the same prompts are replayed on a trtllm_gen server and compared
-   (output-level; byte-level comparison is impossible — the KV formats
-   differ).
+   the same prompts are replayed on a trtllm server and compared (output-level).
 2. Long multi-k-token prompts do the same comparison for the varlen prefill
    path (mixed lengths fired concurrently to exercise cum_seq_lens_q
    packing; a repeat run exercises the radix-cache-hit / cached-prefix
    extend, and the longest prompt exceeds --chunked-prefill-size so chunked
    prefill is exercised too).
-3. Decode-correctness probes + a GSM8K sanity eval run on the trtllm_gen
+3. Decode-correctness probes + a GSM8K sanity eval run on the trtllm
    server.
 4. A CUDA-graph capture/replay smoke: concurrent decode batches of varying
    size (replaying different captured decode-graph buckets) must stay
@@ -41,19 +39,8 @@ from sglang.test.test_utils import (
 
 register_cuda_ci(est_time=7200, suite="nightly-8-gpu-b200", nightly=True)
 
-# The canonical checkpoint used by every other DSv4 test (test/manual/dsv4).
-# The sgl-project/DeepSeek-V4-Flash-FP8 repack does NOT load on this code
-# base: it keeps wo_a / compressor / indexer / gate weights in BF16 while its
-# quantization_config declares whole-model fp8, so weight loading fails with
-# "Downcasting not allowed" on the fp8-created params.
 DSV4_FLASH_MODEL_PATH = "deepseek-ai/DeepSeek-V4-Flash"
-
-# DSV4 model load + DeepGEMM warmup exceeds the 600s default by a wide margin.
 SERVER_LAUNCH_TIMEOUT = 3600
-
-# No SGLANG_DSV4_FP4_EXPERTS override: when unset, model_config auto-detects
-# the routed-expert layout from the checkpoint (V4-Flash ships MXFP4 experts;
-# forcing "0" makes expert weight loading fail on shape mismatch).
 DSV4_BASE_ENV = {
     "SGLANG_JIT_DEEPGEMM_FAST_WARMUP": "1",
 }
@@ -66,19 +53,15 @@ SERVER_ARGS = [
     "32",
     "--mem-fraction-static",
     "0.85",
-    # Below the longest LONG_PROMPTS entry so at least one prompt prefills
-    # in multiple chunks (cached-prefix extends through the varlen prefill).
     "--chunked-prefill-size",
     "4096",
-    # V4-Flash ships MXFP4 routed experts; the auto-selected Triton MoE
-    # runner cannot consume the packed layout ("Hidden size mismatch" at
-    # graph capture). Same pairing as the B200 Flash cookbook recipe.
+    # V4-Flash shis MXFP4 routed experts, and the auto-selected Triton MoE runner
+    # cannot consume the packed layout. Matches the B200 Flash cookbook recipe.
     "--moe-runner-backend",
     "flashinfer_mxfp4",
     "--disable-flashinfer-autotune",
 ]
 
-# Deterministic prompts for the FlashMLA-vs-trtllm_gen output comparison.
 COMPARE_PROMPTS = [
     "The capital of France is",
     "In one sentence, explain why the sky is blue.",
@@ -95,7 +78,7 @@ COMPARE_MAX_NEW_TOKENS = 64
 # strong average prefix similarity rather than exact equality.
 COMPARE_MIN_MEAN_SIMILARITY = 0.6
 
-# Long multi-k-token prompts that actually exercise the trtllm-gen varlen
+# Long multi-k-token prompts that exercise the trtllm-gen varlen
 # prefill: real c4 indexer top-k selection needs >~2k tokens of context and
 # the c128 far tier needs whole 128-token pages; the mixed lengths also
 # exercise cum_seq_lens_q packing when fired concurrently, and the longest
@@ -148,14 +131,12 @@ def _is_sm100() -> bool:
 
 
 def _launch(backend: str):
-    env = dict(DSV4_BASE_ENV)
-    env["SGLANG_DSV4_ATTN_DECODE_BACKEND"] = backend
     return popen_launch_server(
         DSV4_FLASH_MODEL_PATH,
         DEFAULT_URL_FOR_TEST,
         timeout=SERVER_LAUNCH_TIMEOUT,
-        other_args=SERVER_ARGS,
-        env=env,
+        other_args=SERVER_ARGS + ["--dsv4-attn-backend", backend],
+        env=dict(DSV4_BASE_ENV),
     )
 
 
@@ -175,19 +156,19 @@ def _greedy_generate(base_url: str, prompt: str, max_new_tokens: int) -> str:
     return resp.json()["text"]
 
 
-class TestDSV4Fp8TrtllmGenBackend(BasicDecodeCorrectnessMixin, CustomTestCase):
-    """TP8 DSv4-Flash-FP8 with SGLANG_DSV4_ATTN_DECODE_BACKEND=trtllm_gen."""
+class TestDSV4Fp8TrtllmBackend(BasicDecodeCorrectnessMixin, CustomTestCase):
+    """TP8 DSv4-Flash-FP8 with --dsv4-attn-backend trtllm."""
 
     @classmethod
     def setUpClass(cls):
         if not _is_sm100():
             raise unittest.SkipTest(
-                "DSv4 trtllm-gen uniform-FP8 decode requires SM100/SM103 (B200)"
+                "DSv4 trtllm uniform-FP8 attention requires SM100/SM103 (Blackwell)"
             )
         cls.base_url = DEFAULT_URL_FOR_TEST
         cls.process = None
 
-        # Phase 1: collect the packed-FP8 FlashMLA greedy baselines (short
+        # Collect the packed-FP8 FlashMLA greedy baselines (short
         # decode-focused prompts + long prefill-focused prompts).
         baseline_process = _launch("flashmla")
         try:
@@ -202,8 +183,8 @@ class TestDSV4Fp8TrtllmGenBackend(BasicDecodeCorrectnessMixin, CustomTestCase):
         finally:
             kill_process_tree(baseline_process.pid)
 
-        # Phase 2: the server under test (kept alive for all test methods).
-        cls.process = _launch("trtllm_gen")
+        # The server under test (kept alive for all test methods).
+        cls.process = _launch("trtllm")
 
     @classmethod
     def tearDownClass(cls):
@@ -226,7 +207,7 @@ class TestDSV4Fp8TrtllmGenBackend(BasicDecodeCorrectnessMixin, CustomTestCase):
         self.assertGreater(
             mean_sim,
             COMPARE_MIN_MEAN_SIMILARITY,
-            f"trtllm_gen greedy outputs diverge from flashmla: "
+            f"trtllm greedy outputs diverge from flashmla: "
             f"mean similarity {mean_sim:.3f}, per-prompt {similarities}",
         )
 
@@ -238,10 +219,9 @@ class TestDSV4Fp8TrtllmGenBackend(BasicDecodeCorrectnessMixin, CustomTestCase):
         construction), then the longest is re-sent alone (radix-cache hit →
         cached-prefix extend, where seq_lens > extend len). The longest
         prompt also exceeds --chunked-prefill-size, covering chunked
-        prefill. Triage order on failure: per-token index construction
-        first, varlen q packing second (see
-        test/manual/dsv4/TESTING_TRTLLM_GEN_FP8.md).
+        prefill.
         """
+
         with concurrent.futures.ThreadPoolExecutor(len(LONG_PROMPTS)) as pool:
             outs = list(
                 pool.map(
@@ -263,7 +243,7 @@ class TestDSV4Fp8TrtllmGenBackend(BasicDecodeCorrectnessMixin, CustomTestCase):
         self.assertGreater(
             mean_sim,
             LONG_MIN_MEAN_SIMILARITY,
-            f"trtllm_gen long-prompt (varlen prefill) outputs diverge from "
+            f"trtllm long-prompt (varlen prefill) outputs diverge from "
             f"flashmla: mean similarity {mean_sim:.3f}, per-prompt {similarities}",
         )
 
@@ -289,7 +269,7 @@ class TestDSV4Fp8TrtllmGenBackend(BasicDecodeCorrectnessMixin, CustomTestCase):
             num_threads=64,
         )
         metrics = run_eval(args)
-        print(f"GSM8K sanity on trtllm_gen decode: {metrics=}")
+        print(f"GSM8K sanity on trtllm decode: {metrics=}")
         self.assertGreater(metrics["score"], GSM8K_MIN_SCORE)
 
     def test_cuda_graph_capture_replay_smoke(self):
