@@ -77,6 +77,8 @@ class PyNcclCommunicator:
         self.disabled = False
 
         self.nccl_version = self.nccl.ncclGetRawVersion()
+        # Native ncclAlltoAll (NCCL >= 2.28); else fall back to grouped send/recv.
+        self.has_native_all_to_all = self.nccl.has_all_to_all()
         if self.rank == 0:
             logger.info("sglang is using nccl==%s", self.nccl.ncclGetVersion())
 
@@ -310,9 +312,10 @@ class PyNcclCommunicator:
     ):
         """All-to-All over the flattened leading dim: each rank sends the i-th
         equal-sized chunk to rank i and receives rank i's chunk into output
-        position i. Uses ncclGroupStart/End to fuse the sends/recvs into a
-        single NCCL operation, which is CUDA-graph-capturable (used by the DCP
-        a2a communication backend)."""
+        position i. Prefers the native ncclAlltoAll collective (NCCL >= 2.28);
+        on older NCCL, falls back to grouped ncclSend/ncclRecv. Both are a
+        single CUDA-graph-capturable NCCL operation (used by the DCP a2a
+        communication backend)."""
         if self.disabled:
             return
         assert input_tensor.device == self.device, (
@@ -333,8 +336,33 @@ class PyNcclCommunicator:
             f"all_to_all_single: input numel ({input_tensor.numel()}) not "
             f"divisible by world_size ({self.world_size})"
         )
+        # Both the native ncclAlltoAll and the grouped narrow()+count fallback
+        # do flat, stride-blind offset/count reads over the raw data_ptr(); a
+        # non-contiguous buffer would silently transfer the wrong bytes. Fail
+        # loudly instead.
+        assert input_tensor.is_contiguous() and output_tensor.is_contiguous(), (
+            "all_to_all_single requires contiguous input and output buffers"
+        )
         chunk_size = input_tensor.numel() // self.world_size
         dtype = ncclDataTypeEnum.from_torch(input_tensor.dtype)
+        stream_ptr = cudaStream_t(stream.cuda_stream)
+
+        if self.has_native_all_to_all:
+            # Native collective (NCCL >= 2.28): one call over the whole buffer,
+            # and eligible for NCCL's optimized / copy-engine paths. `chunk_size`
+            # is the per-peer element count; equal-split semantics match the
+            # grouped fallback below.
+            self.nccl.ncclAlltoAll(
+                buffer_type(input_tensor.data_ptr()),
+                buffer_type(output_tensor.data_ptr()),
+                chunk_size,
+                dtype,
+                self.comm,
+                stream_ptr,
+            )
+            return
+
+        # Fallback for NCCL < 2.28: fuse per-peer send/recv into one operation.
         self.nccl.ncclGroupStart()
         for i in range(self.world_size):
             send_buf = input_tensor.narrow(0, i * chunk_size, chunk_size)
@@ -344,7 +372,7 @@ class PyNcclCommunicator:
                 dtype,
                 i,
                 self.comm,
-                cudaStream_t(stream.cuda_stream),
+                stream_ptr,
             )
             recv_buf = output_tensor.narrow(0, i * chunk_size, chunk_size)
             self.nccl.ncclRecv(
@@ -353,7 +381,7 @@ class PyNcclCommunicator:
                 dtype,
                 i,
                 self.comm,
-                cudaStream_t(stream.cuda_stream),
+                stream_ptr,
             )
         self.nccl.ncclGroupEnd()
 
