@@ -1066,6 +1066,30 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         return self.runner.run(dispatch_output, quant_info)
 
+    def _apply_sm100_trtllm_gen(self, layer, dispatch_output):
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            FlashInferTrtllmGenMxfp4MoeQuantInfo,
+        )
+
+        quant_info = FlashInferTrtllmGenMxfp4MoeQuantInfo(
+            w13_weight=layer.w13_weight,
+            w2_weight=layer.w2_weight,
+            w13_weight_scale=layer.w13_weight_scale,
+            w2_weight_scale=layer.w2_weight_scale,
+            w13_weight_bias=layer.w13_weight_bias,
+            w2_weight_bias=layer.w2_weight_bias,
+            gemm1_alpha=layer.gemm1_alpha,
+            gemm1_beta=layer.gemm1_beta,
+            gemm1_clamp_limit=layer.gemm1_clamp_limit,
+            global_num_experts=layer.num_experts,
+            local_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
+            local_num_experts=layer.num_local_experts,
+            intermediate_size_per_partition=self.intermediate_size_per_partition,
+            hidden_size=self.hidden_size,
+            flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
+        )
+        return self.runner.run(dispatch_output, quant_info)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -1142,28 +1166,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if self._fi_kernel == "cutlass_sm90":
             return self._apply_sm90_cutlass(layer, dispatch_output)
         if self.use_flashinfer:
-            from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
-                FlashInferTrtllmGenMxfp4MoeQuantInfo,
-            )
-
-            quant_info = FlashInferTrtllmGenMxfp4MoeQuantInfo(
-                w13_weight=layer.w13_weight,
-                w2_weight=layer.w2_weight,
-                w13_weight_scale=layer.w13_weight_scale,
-                w2_weight_scale=layer.w2_weight_scale,
-                w13_weight_bias=layer.w13_weight_bias,
-                w2_weight_bias=layer.w2_weight_bias,
-                gemm1_alpha=layer.gemm1_alpha,
-                gemm1_beta=layer.gemm1_beta,
-                gemm1_clamp_limit=layer.gemm1_clamp_limit,
-                global_num_experts=layer.num_experts,
-                local_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
-                local_num_experts=layer.num_local_experts,
-                intermediate_size_per_partition=self.intermediate_size_per_partition,
-                hidden_size=self.hidden_size,
-                flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
-            )
-            return self.runner.run(dispatch_output, quant_info)
+            return self._apply_sm100_trtllm_gen(layer, dispatch_output)
         if _use_aiter:
             from sglang.srt.layers.moe.moe_runner.aiter import (
                 AiterMoeQuantInfo,
