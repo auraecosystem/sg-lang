@@ -5,9 +5,11 @@ import torch
 try:
     from sglang.srt.hardware_backend.npu.norm.argmax_softmax_prob import (
         argmax_softmax_prob_fused,
+        scrub_argmax_fused,
     )
 except (ImportError, OSError):
     argmax_softmax_prob_fused = None
+    scrub_argmax_fused = None
 
 
 def init_graph_state(
@@ -144,6 +146,7 @@ def graph_step(
     vocab_size = full_logits.shape[-1]
     device = input_ids.device
 
+    scrub_x = None
     if precomputed_x is not None:
         if precomputed_interleaved:
             x = precomputed_x[:, : block_size * 2 : 2]
@@ -153,6 +156,22 @@ def graph_step(
             x = precomputed_x[:, :block_size]
             p = precomputed_p[:, :block_size]
             top_ids = precomputed_top_ids[:, :block_size]
+    elif (
+        argmax_softmax_prob_fused is not None
+        and scrub_argmax_fused is not None
+        and full_logits.device.type == "npu"
+        and os.environ.get("SGLANG_NPU_JTI_FUSED_SCRUB", "0") == "1"
+    ):
+        flat_logits = full_logits.view(-1, vocab_size)
+        x_flat, p_flat = argmax_softmax_prob_fused(flat_logits)
+        scrub_flat = scrub_argmax_fused(
+            flat_logits,
+            delete_token_id,
+            split_token_id,
+        )
+        x = x_flat.view(batch_size, block_size)
+        p = p_flat.view(batch_size, block_size)
+        scrub_x = scrub_flat.view(batch_size, block_size)
     else:
         # Fixed top-3 gives both the normal argmax and the best candidate
         # after DELETE/SPLIT are forbidden at force-finish time.
@@ -174,9 +193,14 @@ def graph_step(
                 index=x.unsqueeze(-1),
             ).squeeze(-1)
 
-    valid_scrub = (top_ids != delete_token_id) & (top_ids != split_token_id)
-    scrub_rank = valid_scrub.to(torch.int32).argmax(dim=-1, keepdim=True)
-    scrub_x = top_ids.gather(-1, scrub_rank).squeeze(-1)
+    if scrub_x is None:
+        valid_scrub = (top_ids != delete_token_id) & (
+            top_ids != split_token_id
+        )
+        scrub_rank = valid_scrub.to(torch.int32).argmax(
+            dim=-1, keepdim=True
+        )
+        scrub_x = top_ids.gather(-1, scrub_rank).squeeze(-1)
 
     valid_token = torch.arange(block_size, device=device).view(1, block_size) < (
         valid_block_size if valid_block_size is not None else block_size

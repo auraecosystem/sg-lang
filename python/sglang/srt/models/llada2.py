@@ -96,6 +96,8 @@ LoraConfig = None
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_npu = is_npu()
+if _is_npu:
+    import torch_npu
 
 # NPU block-routing kernel selector: block_topk_triton is broken on Ascend 910B3
 # (silent wrong output at toy scale; UB-overflow compile failure at real 256-expert
@@ -105,6 +107,27 @@ import os as _os_block_topk
 
 _BLOCK_TOPK_IMPL = _os_block_topk.environ.get(
     "SGLANG_NPU_BLOCK_TOPK_IMPL", "cann_hybrid" if _is_npu else "triton"
+)
+_BLOCK_TOPK_FUSED_TOKEN_SELECTION = (
+    _is_npu
+    and _os_block_topk.environ.get(
+        "SGLANG_NPU_BLOCK_TOPK_FUSED_TOKEN_SELECTION", "0"
+    )
+    == "1"
+)
+_BLOCK_TOPK_PRECOMPUTE_TIE = (
+    _is_npu
+    and _os_block_topk.environ.get(
+        "SGLANG_NPU_BLOCK_TOPK_PRECOMPUTE_TIE", "0"
+    )
+    == "1"
+)
+_BLOCK_TOPK_ASSUME_FINITE_SCORES = (
+    _is_npu
+    and _os_block_topk.environ.get(
+        "SGLANG_NPU_BLOCK_TOPK_ASSUME_FINITE_SCORES", "0"
+    )
+    == "1"
 )
 
 import triton
@@ -332,6 +355,7 @@ def block_topk_cann_hybrid(
     block_size: int,
     expert_capacity: int,
     top_k: int,
+    expert_tie_break: Optional[torch.Tensor] = None,
 ):
     """Pure torch/CANN-op replacement for block_topk_triton.
 
@@ -374,8 +398,12 @@ def block_topk_cann_hybrid(
     routing_scores_blocked = routing_scores.view(num_blocks, block_size, num_experts)
     block_expert_scores = routing_scores_blocked.max(dim=1).values
 
-    expert_idx = torch.arange(num_experts, device=device, dtype=torch.float32)
-    combined = block_expert_scores - expert_idx * 3e-7
+    if expert_tie_break is None:
+        expert_idx = torch.arange(
+            num_experts, device=device, dtype=torch.float32
+        )
+        expert_tie_break = -expert_idx * 3e-7
+    combined = block_expert_scores + expert_tie_break
     _, cap_ids = combined.topk(expert_capacity, dim=-1)
     if _os_block_topk.environ.get("SGLANG_NPU_BLOCK_TOPK_GATHER_CAPACITY", "0") == "1":
         # Only expert_capacity experts can win a route. Select directly from
@@ -383,7 +411,20 @@ def block_topk_cann_hybrid(
         # experts.
         cap_ids_per_token = cap_ids.unsqueeze(1).expand(-1, block_size, -1)
         capacity_scores = routing_scores_blocked.gather(2, cap_ids_per_token)
-        _, local_ids = capacity_scores.topk(top_k, dim=-1)
+        capacity_scores = (
+            capacity_scores - cap_ids_per_token.to(torch.float32) * 3e-7
+        )
+        if _BLOCK_TOPK_FUSED_TOKEN_SELECTION:
+            _, local_ids, _ = torch_npu.npu_moe_gating_top_k(
+                capacity_scores.view(padded_num_tokens, expert_capacity),
+                top_k,
+                norm_type=0,
+            )
+            local_ids = local_ids.to(torch.int64).view(
+                num_blocks, block_size, top_k
+            )
+        else:
+            _, local_ids = capacity_scores.topk(top_k, dim=-1)
         ids = cap_ids_per_token.gather(2, local_ids).view(padded_num_tokens, top_k)
     else:
         allowed = torch.zeros_like(combined, dtype=torch.bool)
@@ -391,20 +432,28 @@ def block_topk_cann_hybrid(
         masked_routing_scores = routing_scores_blocked.masked_fill(
             ~allowed.unsqueeze(1), -10000.0
         ).view(padded_num_tokens, num_experts)
-        _, ids = masked_routing_scores.topk(top_k, dim=-1)
+        token_combined = masked_routing_scores + expert_tie_break.unsqueeze(0)
+        _, ids = token_combined.topk(top_k, dim=-1)
 
     # Correction bias affects expert selection, not the returned normalized
     # weights. Match the original Triton kernel by gathering unbiased sigmoid
     # scores after the expert IDs have been chosen.
     selected_base_scores = base_scores.gather(1, ids)
     row_max = selected_base_scores.max(dim=-1, keepdim=True).values
-    safe = row_max > 1e-30
-    inv_m = 1.0 / torch.where(safe, row_max, torch.ones_like(row_max))
-    scaled = selected_base_scores * inv_m
-    sum_val = scaled.sum(dim=-1, keepdim=True)
-    normalized = scaled / sum_val
-    uniform = torch.full_like(selected_base_scores, 1.0 / top_k)
-    weights = torch.where(safe.expand_as(selected_base_scores), normalized, uniform)
+    if _BLOCK_TOPK_ASSUME_FINITE_SCORES:
+        # Finite FP32 sigmoid outputs are positive, so the fallback cannot run.
+        scaled = selected_base_scores * (1.0 / row_max)
+        weights = scaled / scaled.sum(dim=-1, keepdim=True)
+    else:
+        safe = row_max > 1e-30
+        inv_m = 1.0 / torch.where(safe, row_max, torch.ones_like(row_max))
+        scaled = selected_base_scores * inv_m
+        sum_val = scaled.sum(dim=-1, keepdim=True)
+        normalized = scaled / sum_val
+        uniform = torch.full_like(selected_base_scores, 1.0 / top_k)
+        weights = torch.where(
+            safe.expand_as(selected_base_scores), normalized, uniform
+        )
 
     return (
         weights[:num_tokens].to(router_logits.dtype),
@@ -534,6 +583,17 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         if self.use_block_routing:
             self.block_size = config.block_size
             self.expert_capacity = config.expert_capacity
+            if _BLOCK_TOPK_PRECOMPUTE_TIE:
+                self.register_buffer(
+                    "_block_expert_tie_break",
+                    -torch.arange(
+                        config.num_experts, dtype=torch.float32
+                    )
+                    * 3e-7,
+                    persistent=False,
+                )
+            else:
+                self._block_expert_tie_break = None
 
         if config.hidden_act != "silu":
             raise ValueError(
@@ -688,6 +748,7 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
                 self.block_size,
                 self.expert_capacity,
                 self.top_k,
+                self._block_expert_tie_break,
             )
 
     def _forward_router_experts(self, hidden_states: torch.Tensor):
