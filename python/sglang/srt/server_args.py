@@ -284,6 +284,7 @@ MOE_A2A_BACKEND_CHOICES = [
     "flashinfer",
     "megamoe",
     "ascend_tp",
+    "shared_ep",
 ]
 
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
@@ -2263,9 +2264,13 @@ class ServerArgs:
             "flashinfer",
             "megamoe",
             "ascend_tp",
+            "shared_ep",
         ],
         Arg(
-            help="Choose the backend for MoE A2A.",
+            help=(
+                "Choose the backend for MoE A2A. shared_ep is a composite "
+                "backend that uses SharedEP for decode and DeepEP for prefill."
+            ),
             choices=MOE_A2A_BACKEND_CHOICES,
             resolvable=True,
         ),
@@ -8402,6 +8407,12 @@ class ServerArgs:
             )
 
         # Check two batch overlap backend requirement.
+        if self.moe_a2a_backend == "shared_ep":
+            from sglang.srt.layers.moe.shared_ep.admission import (
+                validate_shared_ep_server_args,
+            )
+
+            validate_shared_ep_server_args(self)
         self._check_two_batch_overlap()
 
         # Check communications compression
