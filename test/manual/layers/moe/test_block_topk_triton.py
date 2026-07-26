@@ -30,7 +30,9 @@ def block_topk_reference(
 
     num_blocks = num_tokens // block_size
     topk_ids = torch.zeros((num_tokens, top_k), dtype=torch.int32, device=device)
-    topk_weights = torch.zeros((num_tokens, top_k), dtype=router_logits.dtype, device=device)
+    topk_weights = torch.zeros(
+        (num_tokens, top_k), dtype=router_logits.dtype, device=device
+    )
 
     for b in range(num_blocks):
         start = b * block_size
@@ -81,7 +83,9 @@ class TestBlockTopkTriton(unittest.TestCase):
         router_logits = torch.randn(
             num_tokens, num_experts, dtype=torch.float32, device=device
         )
-        correction_bias = torch.randn(num_experts, dtype=torch.float32, device=device) * 0.1
+        correction_bias = (
+            torch.randn(num_experts, dtype=torch.float32, device=device) * 0.1
+        )
 
         weights_triton, ids_triton = block_topk_triton(
             router_logits, correction_bias, block_size, expert_capacity, top_k
@@ -117,8 +121,7 @@ class TestBlockTopkTriton(unittest.TestCase):
                 for k in range(top_k)
             }
             ref_weight_map = {
-                int(ref_experts[k]): float(weights_ref[t, k])
-                for k in range(top_k)
+                int(ref_experts[k]): float(weights_ref[t, k]) for k in range(top_k)
             }
             for expert_id in triton_weight_map:
                 self.assertAlmostEqual(

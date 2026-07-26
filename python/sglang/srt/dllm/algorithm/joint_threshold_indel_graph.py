@@ -194,12 +194,8 @@ def graph_step(
             ).squeeze(-1)
 
     if scrub_x is None:
-        valid_scrub = (top_ids != delete_token_id) & (
-            top_ids != split_token_id
-        )
-        scrub_rank = valid_scrub.to(torch.int32).argmax(
-            dim=-1, keepdim=True
-        )
+        valid_scrub = (top_ids != delete_token_id) & (top_ids != split_token_id)
+        scrub_rank = valid_scrub.to(torch.int32).argmax(dim=-1, keepdim=True)
         scrub_x = top_ids.gather(-1, scrub_rank).squeeze(-1)
 
     valid_token = torch.arange(block_size, device=device).view(1, block_size) < (

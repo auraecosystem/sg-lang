@@ -43,8 +43,7 @@ if _TRITON_AVAILABLE:
                     other=float("-inf"),
                 )
                 values = tl.where(
-                    (offsets != delete_token_id)
-                    & (offsets != split_token_id),
+                    (offsets != delete_token_id) & (offsets != split_token_id),
                     values,
                     float("-inf"),
                 )
@@ -85,9 +84,9 @@ if _TRITON_AVAILABLE:
                 ).to(tl.float32)
                 chunk_max = tl.max(values, axis=0)
                 new_max = tl.maximum(running_max, chunk_max)
-                running_sum = running_sum * tl.exp(
-                    running_max - new_max
-                ) + tl.sum(tl.exp(values - new_max), axis=0)
+                running_sum = running_sum * tl.exp(running_max - new_max) + tl.sum(
+                    tl.exp(values - new_max), axis=0
+                )
                 chunk_argmax = tl.argmax(values, axis=0).to(tl.int64) + start
                 running_argmax = tl.where(
                     chunk_max > running_max,
@@ -118,9 +117,7 @@ def argmax_softmax_prob_fused(
     num_rows, vocab_size = logits.shape
     logits = logits.contiguous()
     argmax = torch.empty(num_rows, dtype=torch.int64, device=logits.device)
-    probability = torch.empty(
-        num_rows, dtype=torch.float32, device=logits.device
-    )
+    probability = torch.empty(num_rows, dtype=torch.float32, device=logits.device)
     _argmax_prob_kernel[(_num_programs(num_rows),)](
         logits,
         argmax,

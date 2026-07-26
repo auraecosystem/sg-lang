@@ -91,9 +91,7 @@ class NPUCudaGraphBackend(FullCudaGraphBackend):
                                 dispatch_mode.update_stream, record.handle
                             )
                             record.op_cache_entry(*record.args, **record.kwargs)
-                            torch.npu.graph_task_update_end(
-                                dispatch_mode.update_stream
-                            )
+                            torch.npu.graph_task_update_end(dispatch_mode.update_stream)
                             record.event.record(dispatch_mode.update_stream)
                 else:
                     graph.update(cpu_update_input=cpu_update_input)
@@ -108,9 +106,7 @@ class NPUCudaGraphBackend(FullCudaGraphBackend):
 
         def freeze(value: Any) -> Any:
             if isinstance(value, dict):
-                return tuple(
-                    sorted((key, freeze(item)) for key, item in value.items())
-                )
+                return tuple(sorted((key, freeze(item)) for key, item in value.items()))
             if isinstance(value, (list, tuple)):
                 return tuple(freeze(item) for item in value)
             if isinstance(value, np.ndarray):
@@ -234,8 +230,7 @@ class NPUCudaGraphBackend(FullCudaGraphBackend):
         signature = self._update_signature(cpu_update_input)
 
         if (
-            os.environ.get("SGLANG_NPU_GRAPH_REUSE_STATIC_DISPATCH", "0")
-            == "1"
+            os.environ.get("SGLANG_NPU_GRAPH_REUSE_STATIC_DISPATCH", "0") == "1"
             and self._bound_update_signatures.get(shape_key) == signature
         ):
             # Denoising iterations within one output block retain the same
@@ -253,9 +248,7 @@ class NPUCudaGraphBackend(FullCudaGraphBackend):
 
         done = threading.Event()
         errors = []
-        self._update_queue.put(
-            (graph, cpu_update_input, done, errors, False)
-        )
+        self._update_queue.put((graph, cpu_update_input, done, errors, False))
         graph.replay()
         done.wait()
         if errors:

@@ -110,23 +110,16 @@ _BLOCK_TOPK_IMPL = _os_block_topk.environ.get(
 )
 _BLOCK_TOPK_FUSED_TOKEN_SELECTION = (
     _is_npu
-    and _os_block_topk.environ.get(
-        "SGLANG_NPU_BLOCK_TOPK_FUSED_TOKEN_SELECTION", "0"
-    )
+    and _os_block_topk.environ.get("SGLANG_NPU_BLOCK_TOPK_FUSED_TOKEN_SELECTION", "0")
     == "1"
 )
 _BLOCK_TOPK_PRECOMPUTE_TIE = (
     _is_npu
-    and _os_block_topk.environ.get(
-        "SGLANG_NPU_BLOCK_TOPK_PRECOMPUTE_TIE", "0"
-    )
-    == "1"
+    and _os_block_topk.environ.get("SGLANG_NPU_BLOCK_TOPK_PRECOMPUTE_TIE", "0") == "1"
 )
 _BLOCK_TOPK_ASSUME_FINITE_SCORES = (
     _is_npu
-    and _os_block_topk.environ.get(
-        "SGLANG_NPU_BLOCK_TOPK_ASSUME_FINITE_SCORES", "0"
-    )
+    and _os_block_topk.environ.get("SGLANG_NPU_BLOCK_TOPK_ASSUME_FINITE_SCORES", "0")
     == "1"
 )
 
@@ -399,9 +392,7 @@ def block_topk_cann_hybrid(
     block_expert_scores = routing_scores_blocked.max(dim=1).values
 
     if expert_tie_break is None:
-        expert_idx = torch.arange(
-            num_experts, device=device, dtype=torch.float32
-        )
+        expert_idx = torch.arange(num_experts, device=device, dtype=torch.float32)
         expert_tie_break = -expert_idx * 3e-7
     combined = block_expert_scores + expert_tie_break
     _, cap_ids = combined.topk(expert_capacity, dim=-1)
@@ -411,18 +402,14 @@ def block_topk_cann_hybrid(
         # experts.
         cap_ids_per_token = cap_ids.unsqueeze(1).expand(-1, block_size, -1)
         capacity_scores = routing_scores_blocked.gather(2, cap_ids_per_token)
-        capacity_scores = (
-            capacity_scores - cap_ids_per_token.to(torch.float32) * 3e-7
-        )
+        capacity_scores = capacity_scores - cap_ids_per_token.to(torch.float32) * 3e-7
         if _BLOCK_TOPK_FUSED_TOKEN_SELECTION:
             _, local_ids, _ = torch_npu.npu_moe_gating_top_k(
                 capacity_scores.view(padded_num_tokens, expert_capacity),
                 top_k,
                 norm_type=0,
             )
-            local_ids = local_ids.to(torch.int64).view(
-                num_blocks, block_size, top_k
-            )
+            local_ids = local_ids.to(torch.int64).view(num_blocks, block_size, top_k)
         else:
             _, local_ids = capacity_scores.topk(top_k, dim=-1)
         ids = cap_ids_per_token.gather(2, local_ids).view(padded_num_tokens, top_k)
@@ -451,9 +438,7 @@ def block_topk_cann_hybrid(
         sum_val = scaled.sum(dim=-1, keepdim=True)
         normalized = scaled / sum_val
         uniform = torch.full_like(selected_base_scores, 1.0 / top_k)
-        weights = torch.where(
-            safe.expand_as(selected_base_scores), normalized, uniform
-        )
+        weights = torch.where(safe.expand_as(selected_base_scores), normalized, uniform)
 
     return (
         weights[:num_tokens].to(router_logits.dtype),
@@ -586,10 +571,7 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
             if _BLOCK_TOPK_PRECOMPUTE_TIE:
                 self.register_buffer(
                     "_block_expert_tie_break",
-                    -torch.arange(
-                        config.num_experts, dtype=torch.float32
-                    )
-                    * 3e-7,
+                    -torch.arange(config.num_experts, dtype=torch.float32) * 3e-7,
                     persistent=False,
                 )
             else:
