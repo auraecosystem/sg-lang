@@ -12,6 +12,7 @@ non-NPU hosts.
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 from contextlib import AbstractContextManager, contextmanager
@@ -26,8 +27,8 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
-from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
-    BaseCudaGraphBackend,
+from sglang.srt.model_executor.runner_backend.full_cuda_graph_backend import (
+    FullCudaGraphBackend,
 )
 from sglang.srt.utils import empty_context, get_bool_env_var
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
     )
 
 
-class NPUCudaGraphBackend(BaseCudaGraphBackend):
+class NPUCudaGraphBackend(FullCudaGraphBackend):
     """One torch.npu.NPUGraph per shape; attention metadata captured
     inside the graph. replay_with_input_update substitutes fresh
     seq_lens without re-recording."""
@@ -71,6 +72,7 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
             daemon=True,
         )
         self._update_thread.start()
+        self._bound_update_signatures: Dict[Any, Any] = {}
 
     def _update_worker(self) -> None:
         """Reuse one device-bound worker for NPUGraph input updates."""
@@ -79,13 +81,54 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
             task = self._update_queue.get()
             if task is None:
                 return
-            graph, cpu_update_input, done, errors = task
+            graph, cpu_update_input, done, errors, reuse_dispatch = task
             try:
-                graph.update(cpu_update_input=cpu_update_input)
+                if reuse_dispatch:
+                    dispatch_mode = graph.graph_dispatch_mode
+                    with torch.npu.stream(dispatch_mode.update_stream):
+                        for record in dispatch_mode.graph_dispatch_records:
+                            torch.npu.graph_task_update_begin(
+                                dispatch_mode.update_stream, record.handle
+                            )
+                            record.op_cache_entry(*record.args, **record.kwargs)
+                            torch.npu.graph_task_update_end(
+                                dispatch_mode.update_stream
+                            )
+                            record.event.record(dispatch_mode.update_stream)
+                else:
+                    graph.update(cpu_update_input=cpu_update_input)
             except BaseException as error:
                 errors.append(error)
             finally:
                 done.set()
+
+    @staticmethod
+    def _update_signature(cpu_update_input: Any) -> Any:
+        """Build a stable value signature for small host graph inputs."""
+
+        def freeze(value: Any) -> Any:
+            if isinstance(value, dict):
+                return tuple(
+                    sorted((key, freeze(item)) for key, item in value.items())
+                )
+            if isinstance(value, (list, tuple)):
+                return tuple(freeze(item) for item in value)
+            if isinstance(value, np.ndarray):
+                return (
+                    str(value.dtype),
+                    tuple(value.shape),
+                    tuple(value.reshape(-1).tolist()),
+                )
+            if isinstance(value, torch.Tensor):
+                host = value.detach().cpu()
+                return (
+                    str(host.dtype),
+                    tuple(host.shape),
+                    tuple(host.reshape(-1).tolist()),
+                )
+            return value
+
+        return freeze(cpu_update_input)
 
     @contextmanager
     def capture_session(self, stream):
@@ -188,19 +231,42 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
             cpu_update_input = [{attr_name: seq_lens}]
 
         graph = self._graphs[shape_key]
+        signature = self._update_signature(cpu_update_input)
+
+        if (
+            os.environ.get("SGLANG_NPU_GRAPH_REUSE_STATIC_DISPATCH", "0")
+            == "1"
+            and self._bound_update_signatures.get(shape_key) == signature
+        ):
+            # Denoising iterations within one output block retain the same
+            # host-side attention attributes. The external attention tasks and
+            # their events must still be submitted for every replay, but their
+            # arguments no longer need handler lookup and rebinding.
+            done = threading.Event()
+            errors = []
+            self._update_queue.put((graph, None, done, errors, True))
+            graph.replay()
+            done.wait()
+            if errors:
+                raise errors[0]
+            return self._outputs[shape_key]
 
         done = threading.Event()
         errors = []
-        self._update_queue.put((graph, cpu_update_input, done, errors))
+        self._update_queue.put(
+            (graph, cpu_update_input, done, errors, False)
+        )
         graph.replay()
         done.wait()
         if errors:
             raise errors[0]
+        self._bound_update_signatures[shape_key] = signature
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
         self._graphs.clear()
         self._outputs.clear()
+        self._bound_update_signatures.clear()
         self._pool = None
         self._update_queue.put(None)
         self._update_thread.join()
