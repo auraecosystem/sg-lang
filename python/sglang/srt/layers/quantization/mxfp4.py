@@ -1029,9 +1029,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             "cutlass_sm90",
             "trtllm_sm100",
         ):
-            # The fused func dispatches by quant-info type.
-            # MoeRunner.__init__ imports flashinfer_cutlass itself to register the
-            # fused func before its FusedOpPool lookup, so no import is needed here.
+            # NOTE: MoeRunner.__init__ (runner.py) imports flashinfer_cutlass
+            # before its FusedOpPool lookup, which is what registers the fused
+            # func. Do not re-add an import here.
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
         else:
             raise NotImplementedError(
@@ -1142,7 +1142,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if self._fi_kernel == "cutlass_sm90":
             return self._apply_sm90_cutlass(layer, dispatch_output)
         if self.use_flashinfer:
-            # SM100 trtllm-gen MXFP4.
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
                 FlashInferTrtllmGenMxfp4MoeQuantInfo,
             )
