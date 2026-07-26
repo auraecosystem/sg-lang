@@ -19,6 +19,15 @@ from sglang.srt.managers.schedule_batch import (
     MultimodalInputFormat,
     MultimodalProcessorOutput,
 )
+from sglang.srt.multimodal.audio_encoder_windowing import (
+    AudioEncoderWindowConfig,
+    AudioEncoderWindowFeatureCache,
+    AudioEncoderWindowRequest,
+    build_audio_encoder_windows,
+)
+from sglang.srt.multimodal.audio_encoder_windowing import (
+    resolve_audio_encoder_window_config as resolve_audio_encoder_window_geometry,
+)
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.runtime_context import get_server_args
 from sglang.srt.utils import (
@@ -225,6 +234,7 @@ class BaseMultimodalProcessor(ABC):
 
         # FIXME: not accurate, model and image specific
         self.NUM_TOKEN_PER_FRAME = 330
+        self._audio_encoder_window_feature_cache = None
 
         requested_mm_io_worker_num = self.server_args.mm_io_worker_num
         env_mm_io_worker_num = os.environ.get("SGLANG_IO_WORKERS")
@@ -365,6 +375,58 @@ class BaseMultimodalProcessor(ABC):
         model does not use M-RoPE.
         """
         return None, None
+
+    def resolve_audio_encoder_window_config(
+        self,
+        declared_config: dict,
+        model_sample_rate: int,
+    ) -> AudioEncoderWindowConfig:
+        encoder_config = self.hf_config
+        config_path = declared_config.get("encoder_config_path")
+        if not isinstance(config_path, (list, tuple)) or not all(
+            isinstance(field, str) and field for field in config_path
+        ):
+            raise ValueError("encoder-cache config path is not declared")
+        for field in config_path:
+            encoder_config = getattr(encoder_config, field)
+        return resolve_audio_encoder_window_geometry(
+            declared_config,
+            encoder_config=encoder_config,
+            processor=self._processor,
+            model_sample_rate=model_sample_rate,
+        )
+
+    def _process_audio_encoder_windows(
+        self,
+        base_output: BaseMultiModalProcessorOutput,
+        mm_tokens: MultimodalSpecialTokens,
+        request: AudioEncoderWindowRequest,
+    ) -> Tuple[List[MultimodalDataItem], torch.Tensor]:
+        raw_items = base_output.audios
+        if len(base_output.organize_results()) != 1 or len(raw_items) != 1:
+            raise ValueError("audio windowing requires exactly one audio item")
+
+        placeholder_token_id = mm_tokens.get_token_id_by_modality(Modality.AUDIO)
+        if placeholder_token_id is None:
+            raise ValueError("placeholder token id is not set for audio")
+
+        input_ids = self._tokenizer(
+            base_output.input_text,
+            return_tensors="pt",
+            padding=False,
+        ).input_ids.flatten()
+        if self._audio_encoder_window_feature_cache is None:
+            self._audio_encoder_window_feature_cache = AudioEncoderWindowFeatureCache()
+        return build_audio_encoder_windows(
+            raw_items[0],
+            input_ids,
+            placeholder_token_id,
+            request.config,
+            processor=self._processor,
+            feature_cache=self._audio_encoder_window_feature_cache,
+            cache_namespace=request.cache_namespace,
+            first_window_index=request.first_window_index,
+        )
 
     @property
     def spatial_merge_size(self):
@@ -1405,11 +1467,51 @@ class BaseMultimodalProcessor(ABC):
                 rebuilt.append(token_id)
         return rebuilt
 
+    def _finalize_mm_items(
+        self,
+        mm_items: List[MultimodalDataItem],
+        input_ids: torch.Tensor,
+        mm_tokens: MultimodalSpecialTokens,
+        processor_output: Any,
+    ) -> Tuple[List[MultimodalDataItem], torch.Tensor, Any]:
+        """Apply the common offset, item-split, and transport preparation."""
+        for item in mm_items:
+            if item.offsets is not None:
+                continue
+            token_id = mm_tokens.get_token_id_by_modality(item.modality)
+            if token_id is None:
+                raise ValueError(f"No token id found for modality: {item.modality}")
+            item.offsets = self.get_mm_items_offset(
+                input_ids=input_ids,
+                mm_token_id=token_id,
+            )
+
+        from sglang.srt.managers.mm_utils import get_new_expanded_mm_items
+
+        mm_items = get_new_expanded_mm_items(mm_items)
+        for item in mm_items:
+            if item.format in (
+                MultimodalInputFormat.PROCESSOR_OUTPUT,
+                MultimodalInputFormat.PRECOMPUTED_EMBEDDING,
+            ):
+                item.set_pad_value()
+
+        if self.use_cuda_ipc:
+            for item in mm_items:
+                if isinstance(item.feature, torch.Tensor):
+                    item.feature = self._wrap_tensor_for_cuda_ipc(item.feature)
+                if isinstance(item.precomputed_embeddings, torch.Tensor):
+                    item.precomputed_embeddings = self._wrap_tensor_for_cuda_ipc(
+                        item.precomputed_embeddings
+                    )
+        return mm_items, input_ids, processor_output
+
     def process_and_combine_mm_data(
         self,
         base_output: BaseMultiModalProcessorOutput,
         mm_tokens: MultimodalSpecialTokens,
         processor=None,
+        audio_encoder_window_request: Optional[AudioEncoderWindowRequest] = None,
         **kwargs,
     ) -> Tuple[List[MultimodalDataItem], torch.Tensor, dict]:
         """
@@ -1421,6 +1523,21 @@ class BaseMultimodalProcessor(ABC):
         """
         processor_override = processor
         processor, tokenizer = self._resolve_processor(processor)
+
+        if audio_encoder_window_request is not None:
+            try:
+                mm_items, input_ids = self._process_audio_encoder_windows(
+                    base_output,
+                    mm_tokens,
+                    audio_encoder_window_request,
+                )
+            except (TypeError, ValueError):
+                logger.warning(
+                    "Audio encoder windowing failed; using monolithic processing",
+                    exc_info=True,
+                )
+            else:
+                return self._finalize_mm_items(mm_items, input_ids, mm_tokens, {})
 
         # Collect all items and categorize them
         all_loaded_data = base_output.organize_results()
@@ -1547,49 +1664,7 @@ class BaseMultimodalProcessor(ABC):
                 add_special_tokens=True,
             ).input_ids.flatten()
 
-        # Add offsets to all items
-        for mm_item in all_collected_items:
-            if mm_item.offsets is not None:
-                continue
-            mm_token_id = mm_tokens.get_token_id_by_modality(mm_item.modality)
-            if mm_token_id is None:
-                raise ValueError(f"No token id found for modality: {mm_item.modality}")
-            mm_item.offsets = self.get_mm_items_offset(
-                input_ids=input_ids,
-                mm_token_id=mm_token_id,
-            )
-
-        # Split bundled items into per-image/video items for better cache granularity
-        from sglang.srt.managers.mm_utils import get_new_expanded_mm_items
-
-        all_collected_items = get_new_expanded_mm_items(all_collected_items)
-
-        for item in all_collected_items:
-            if item.format in (
-                MultimodalInputFormat.PROCESSOR_OUTPUT,
-                MultimodalInputFormat.PRECOMPUTED_EMBEDDING,
-            ):
-                item.set_pad_value()
-
-        """
-        solution for cuda-ipc memory-leak:
-        1. memory-pool:  each time get a slice from memory-pool and use it as transport-data (with async lock guard)
-        2. if can not get a slice , transport normal tensor
-        3. copy tensor in scheduler and release it (use position mark)
-        4. copy
-        """
-
-        if self.use_cuda_ipc:
-            # post-process, prepare for cuda-ipc transfer
-            for item in all_collected_items:
-                if isinstance(item.feature, torch.Tensor):
-                    item.feature = self._wrap_tensor_for_cuda_ipc(item.feature)
-                if isinstance(item.precomputed_embeddings, torch.Tensor):
-                    item.precomputed_embeddings = self._wrap_tensor_for_cuda_ipc(
-                        item.precomputed_embeddings
-                    )
-
-        return all_collected_items, input_ids, ret
+        return self._finalize_mm_items(all_collected_items, input_ids, mm_tokens, ret)
 
     async def process_and_combine_mm_data_async(
         self,

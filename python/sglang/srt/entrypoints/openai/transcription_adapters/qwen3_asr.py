@@ -11,6 +11,8 @@ from sglang.srt.entrypoints.openai.transcription_adapters.base import (
 )
 from sglang.srt.multimodal.processors.qwen3_asr import DEFAULT_ASR_PROMPT
 
+_LONG_AUDIO_GATE_SEC = 60.0
+
 
 @register_transcription_adapter("Qwen3ASR")
 class Qwen3ASRAdapter(TranscriptionAdapter):
@@ -37,9 +39,34 @@ class Qwen3ASRAdapter(TranscriptionAdapter):
 
     @property
     def realtime_slicing_config(self) -> dict:
-        # Keep short/mid utterances cumulative; slice only long sessions where
-        # bounded prefill/memory is worth the boundary risk.
-        return {"enabled": True, "left_overlap_ms": 2000, "min_audio_sec": 45.0}
+        # The endpoint defaults to a 60s item cap. Preserve its cumulative path;
+        # slicing is only relevant when an operator explicitly raises that cap.
+        return {
+            "left_overlap_ms": 2000,
+            "min_audio_sec": _LONG_AUDIO_GATE_SEC,
+        }
+
+    @property
+    def realtime_encoder_cache_config(self) -> dict:
+        # The encoder chunks mel features in 2 * n_window-frame blocks, so a
+        # reusable attention window must contain an integral number of them.
+        return {
+            "strategy": "whisper_fixed_window",
+            "encoder_config_path": ("thinker_config", "audio_config"),
+            "window_frames_attr": "n_window_infer",
+            "alignment_frames_attr": "n_window",
+            "alignment_frames_multiplier": 2,
+            # Retain 64 seconds of encoder-aligned acoustic context. Older
+            # windows are represented by the decoder prefix after handoff.
+            "max_audio_context_windows": 8,
+            # A longer lexical anchor keeps long recordings from matching an
+            # earlier, similar passage and restarting generation from there.
+            "decoder_prefix_max_tokens": 512,
+            # Suffix words must already agree across consecutive decodes. Keep
+            # one more word out of the prefix to avoid committing a premature
+            # sentence end without repeatedly decoding the 5-word ASR tail.
+            "decoder_prefix_holdback_words": 1,
+        }
 
     def build_sampling_params(self, request: TranscriptionRequest) -> dict:
         temperature = request.temperature
