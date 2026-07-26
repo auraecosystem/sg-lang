@@ -59,7 +59,7 @@ from sglang.srt.layers.moe import (
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.token_dispatcher import DeepEPDispatcher
-from sglang.srt.layers.moe.topk import TopK, StandardTopKOutput
+from sglang.srt.layers.moe.topk import StandardTopKOutput, TopK
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.layers.rotary_embedding import get_rope
@@ -102,6 +102,7 @@ _is_npu = is_npu()
 # scale) -- default to the validated CANN-hybrid torch-ops replacement on NPU. Set
 # SGLANG_NPU_BLOCK_TOPK_IMPL=triton to force the original kernel for comparison.
 import os as _os_block_topk
+
 _BLOCK_TOPK_IMPL = _os_block_topk.environ.get(
     "SGLANG_NPU_BLOCK_TOPK_IMPL", "cann_hybrid" if _is_npu else "triton"
 )
@@ -136,10 +137,14 @@ def _block_aggregation_kernel(
     token_offs = block_start_token + offs_token_in_block[:, None]
     token_mask = token_offs < num_tokens
 
-    ptr_2d = router_logits_ptr + token_offs * stride_logits_n + expert_offs[None, :] * stride_logits_e
+    ptr_2d = (
+        router_logits_ptr
+        + token_offs * stride_logits_n
+        + expert_offs[None, :] * stride_logits_e
+    )
     mask_2d = token_mask & expert_mask[None, :]
 
-    logits_2d = tl.load(ptr_2d, mask=mask_2d, other=float('-inf'))
+    logits_2d = tl.load(ptr_2d, mask=mask_2d, other=float("-inf"))
     scores_2d = tl.sigmoid(logits_2d.to(tl.float32))
     routing_scores_2d = scores_2d + bias[None, :]
 
@@ -147,7 +152,7 @@ def _block_aggregation_kernel(
 
     # Tie-break by expert index.
     combined_values = block_expert_scores - (expert_offs.to(tl.float32) * 3e-7)
-    combined_values = tl.where(expert_mask, combined_values, float('-inf'))
+    combined_values = tl.where(expert_mask, combined_values, float("-inf"))
     sorted_scores = tl.sort(combined_values, descending=True)
     mask = expert_capacity - 1 == expert_offs
     threshold_val = tl.sum(sorted_scores * mask)
@@ -157,8 +162,11 @@ def _block_aggregation_kernel(
     allowed_cumsum = tl.cumsum(allowed.to(tl.int32), axis=0)
     allowed = allowed & (allowed_cumsum <= expert_capacity)
 
-    tl.store(allowed_mask_ptr + block_id * num_experts_total + expert_offs,
-             allowed, mask=expert_mask)
+    tl.store(
+        allowed_mask_ptr + block_id * num_experts_total + expert_offs,
+        allowed,
+        mask=expert_mask,
+    )
 
 
 @triton.jit
@@ -193,7 +201,7 @@ def _token_topk_kernel(
     logits = tl.load(
         router_logits_ptr + token_idx * stride_logits_n + expert_offs * stride_logits_e,
         mask=expert_mask,
-        other=float('-inf')
+        other=float("-inf"),
     )
     base_scores = tl.sigmoid(logits.to(tl.float32))
     routing_scores = base_scores + bias
@@ -201,13 +209,13 @@ def _token_topk_kernel(
     allowed_mask = tl.load(
         allowed_mask_ptr + block_id * num_experts_total + expert_offs,
         mask=expert_mask,
-        other=False
+        other=False,
     )
 
     masked_scores = tl.where(allowed_mask, routing_scores, -10000.0)
 
     combined_scores = masked_scores - (expert_offs.to(tl.float32) * 3e-7)
-    combined_scores = tl.where(expert_mask, combined_scores, float('-inf'))
+    combined_scores = tl.where(expert_mask, combined_scores, float("-inf"))
     sorted_combined = tl.sort(combined_scores, descending=True)
 
     threshold_token_score = tl.sum(sorted_combined * (top_k - 1 == expert_offs))
@@ -217,12 +225,20 @@ def _token_topk_kernel(
     token_expert_mask = token_expert_mask & (token_expert_idx_cumsum <= top_k)
     token_expert_idx = token_expert_idx_cumsum * token_expert_mask - 1
     safe_expert_idx = tl.where(token_expert_mask, token_expert_idx, 0)
-    tl.store(topk_ids_ptr + token_idx * top_k + safe_expert_idx, expert_offs, token_expert_mask)
+    tl.store(
+        topk_ids_ptr + token_idx * top_k + safe_expert_idx,
+        expert_offs,
+        token_expert_mask,
+    )
     offs_topk = tl.arange(0, TOPK_POW2)
     topk_mask = offs_topk < top_k
     tl.debug_barrier()
-    current_topk_ids = tl.load(topk_ids_ptr + token_idx * top_k + offs_topk, mask=topk_mask, other=0)
-    current_topk_vals = tl.where(topk_mask, base_scores.gather(current_topk_ids, 0), 0.)
+    current_topk_ids = tl.load(
+        topk_ids_ptr + token_idx * top_k + offs_topk, mask=topk_mask, other=0
+    )
+    current_topk_vals = tl.where(
+        topk_mask, base_scores.gather(current_topk_ids, 0), 0.0
+    )
 
     if top_k > 1:
         # Normalize with row-max rescaling; uniform fallback if all scores ≈ 0.
@@ -264,7 +280,9 @@ def block_topk_triton(
         (num_blocks, num_experts_total), dtype=torch.bool, device=device
     )
     topk_ids = torch.empty((num_tokens, top_k), dtype=torch.int32, device=device)
-    topk_weights = torch.empty((num_tokens, top_k), dtype=router_logits.dtype, device=device)
+    topk_weights = torch.empty(
+        (num_tokens, top_k), dtype=router_logits.dtype, device=device
+    )
 
     BLOCK_SIZE_E = triton.next_power_of_2(num_experts_total)
     topk_pow2 = triton.next_power_of_2(top_k)
@@ -307,6 +325,7 @@ def block_topk_triton(
 
     return topk_weights, topk_ids
 
+
 def block_topk_cann_hybrid(
     router_logits: torch.Tensor,
     correction_bias: torch.Tensor,
@@ -337,34 +356,60 @@ def block_topk_cann_hybrid(
             torch.empty((0, top_k), dtype=router_logits.dtype, device=device),
             torch.empty((0, top_k), dtype=torch.int32, device=device),
         )
-    assert num_tokens % block_size == 0
-    num_blocks = num_tokens // block_size
-
-    scores = torch.sigmoid(router_logits.float()) + correction_bias.float()
-    scores_blocked = scores.view(num_blocks, block_size, num_experts)
-    block_expert_scores = scores_blocked.max(dim=1).values
+    base_scores = torch.sigmoid(router_logits.float())
+    routing_scores = base_scores + correction_bias.float()
+    # Keep routing in fixed-size groups when a partially filled graph bucket
+    # supplies fewer rows. Padded rows cannot win the block maximum and are
+    # removed from the returned tensors.
+    num_blocks = (num_tokens + block_size - 1) // block_size
+    padded_num_tokens = num_blocks * block_size
+    pad_tokens = padded_num_tokens - num_tokens
+    if pad_tokens:
+        base_scores = F.pad(base_scores, (0, 0, 0, pad_tokens), value=0.0)
+        routing_scores = F.pad(
+            routing_scores,
+            (0, 0, 0, pad_tokens),
+            value=float("-inf"),
+        )
+    routing_scores_blocked = routing_scores.view(num_blocks, block_size, num_experts)
+    block_expert_scores = routing_scores_blocked.max(dim=1).values
 
     expert_idx = torch.arange(num_experts, device=device, dtype=torch.float32)
     combined = block_expert_scores - expert_idx * 3e-7
     _, cap_ids = combined.topk(expert_capacity, dim=-1)
-    allowed = torch.zeros_like(combined, dtype=torch.bool)
-    allowed.scatter_(1, cap_ids, True)
+    if _os_block_topk.environ.get("SGLANG_NPU_BLOCK_TOPK_GATHER_CAPACITY", "0") == "1":
+        # Only expert_capacity experts can win a route. Select directly from
+        # that compact list rather than evaluating token top-k across all
+        # experts.
+        cap_ids_per_token = cap_ids.unsqueeze(1).expand(-1, block_size, -1)
+        capacity_scores = routing_scores_blocked.gather(2, cap_ids_per_token)
+        _, local_ids = capacity_scores.topk(top_k, dim=-1)
+        ids = cap_ids_per_token.gather(2, local_ids).view(padded_num_tokens, top_k)
+    else:
+        allowed = torch.zeros_like(combined, dtype=torch.bool)
+        allowed.scatter_(1, cap_ids, True)
+        masked_routing_scores = routing_scores_blocked.masked_fill(
+            ~allowed.unsqueeze(1), -10000.0
+        ).view(padded_num_tokens, num_experts)
+        _, ids = masked_routing_scores.topk(top_k, dim=-1)
 
-    allowed_tok = allowed.repeat_interleave(block_size, dim=0)
-    masked_scores = scores.masked_fill(~allowed_tok, -10000.0)
-    vals, ids = masked_scores.topk(top_k, dim=-1)
-
-    row_max = vals.max(dim=-1, keepdim=True).values
+    # Correction bias affects expert selection, not the returned normalized
+    # weights. Match the original Triton kernel by gathering unbiased sigmoid
+    # scores after the expert IDs have been chosen.
+    selected_base_scores = base_scores.gather(1, ids)
+    row_max = selected_base_scores.max(dim=-1, keepdim=True).values
     safe = row_max > 1e-30
     inv_m = 1.0 / torch.where(safe, row_max, torch.ones_like(row_max))
-    scaled = vals * inv_m
+    scaled = selected_base_scores * inv_m
     sum_val = scaled.sum(dim=-1, keepdim=True)
     normalized = scaled / sum_val
-    uniform = torch.full_like(vals, 1.0 / top_k)
-    weights = torch.where(safe.expand_as(vals), normalized, uniform)
+    uniform = torch.full_like(selected_base_scores, 1.0 / top_k)
+    weights = torch.where(safe.expand_as(selected_base_scores), normalized, uniform)
 
-    return weights.to(router_logits.dtype), ids.to(torch.int32)
-
+    return (
+        weights[:num_tokens].to(router_logits.dtype),
+        ids[:num_tokens].to(torch.int32),
+    )
 
 
 split_qkv_rmsnorm_rope_pos_cache_half_npu = None
@@ -630,14 +675,18 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
         _BLOCK_TOPK_IMPL / SGLANG_NPU_BLOCK_TOPK_IMPL env var."""
         if _BLOCK_TOPK_IMPL == "triton":
             return block_topk_triton(
-                router_logits, self.correction_bias,
-                self.block_size, self.expert_capacity,
+                router_logits,
+                self.correction_bias,
+                self.block_size,
+                self.expert_capacity,
                 self.top_k,
             )
         else:
             return block_topk_cann_hybrid(
-                router_logits, self.correction_bias,
-                self.block_size, self.expert_capacity,
+                router_logits,
+                self.correction_bias,
+                self.block_size,
+                self.expert_capacity,
                 self.top_k,
             )
 
@@ -717,8 +766,8 @@ class LLaDA2MoeSparseMoeBlock(nn.Module):
                     self.forward_normal_block_routing_dual_stream(hidden_states)
                 )
             else:
-                final_hidden_states, shared_output = (
-                    self.forward_normal_dual_stream(hidden_states)
+                final_hidden_states, shared_output = self.forward_normal_dual_stream(
+                    hidden_states
                 )
         else:
             shared_output = self._forward_shared_experts(hidden_states)

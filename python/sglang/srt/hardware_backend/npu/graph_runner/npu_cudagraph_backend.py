@@ -12,6 +12,7 @@ non-NPU hosts.
 
 from __future__ import annotations
 
+import queue
 import threading
 from contextlib import AbstractContextManager, contextmanager
 from functools import partial
@@ -63,6 +64,28 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         self._enable_torch_compile = getattr(
             cuda_graph_runner, "enable_torch_compile", False
         )
+        self._update_queue: queue.Queue = queue.Queue()
+        self._update_thread = threading.Thread(
+            target=self._update_worker,
+            name="npu-graph-update",
+            daemon=True,
+        )
+        self._update_thread.start()
+
+    def _update_worker(self) -> None:
+        """Reuse one device-bound worker for NPUGraph input updates."""
+        self._device_module.set_device(self._device_id)
+        while True:
+            task = self._update_queue.get()
+            if task is None:
+                return
+            graph, cpu_update_input, done, errors = task
+            try:
+                graph.update(cpu_update_input=cpu_update_input)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                done.set()
 
     @contextmanager
     def capture_session(self, stream):
@@ -166,17 +189,18 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
 
         graph = self._graphs[shape_key]
 
-        def _update():
-            self._device_module.set_device(self._device_id)
-            graph.update(cpu_update_input=cpu_update_input)
-
-        thread = threading.Thread(target=_update)
-        thread.start()
+        done = threading.Event()
+        errors = []
+        self._update_queue.put((graph, cpu_update_input, done, errors))
         graph.replay()
-        thread.join()
+        done.wait()
+        if errors:
+            raise errors[0]
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
         self._graphs.clear()
         self._outputs.clear()
         self._pool = None
+        self._update_queue.put(None)
+        self._update_thread.join()

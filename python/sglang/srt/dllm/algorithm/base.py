@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from typing import Any, List, Optional, Tuple, Union
 
 import torch
@@ -74,6 +75,7 @@ class DllmAlgorithm:
         batch_size = forward_batch.batch_size
         start_list = self._block_start_list(forward_batch)
 
+        forward_batch._dllm_inner_replay = False
         out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
         # No mask to denoise: return empty so process_batch_result_dllm skips the
         # stream branch (matches the pre-refactor behavior).
@@ -81,10 +83,16 @@ class DllmAlgorithm:
             return out.logits_output, [], None, None, out.can_run_graph
 
         states = self.init_step_state(forward_batch)
+        fast_graph_replay = (
+            os.environ.get("SGLANG_DLLM_FAST_GRAPH_REPLAY", "0") == "1"
+            and out.can_run_graph
+        )
         for _ in range(self.max_steps(self.block_size)):
             done = self.step(forward_batch, out.logits_output.full_logits, states)
             if all(done):
                 break
+            if fast_graph_replay:
+                forward_batch._dllm_inner_replay = True
             out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
 
         next_token_ids = forward_batch.input_ids.view(batch_size, self.block_size)
