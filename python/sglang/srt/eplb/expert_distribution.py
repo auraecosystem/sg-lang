@@ -874,7 +874,7 @@ class _BufferedDetailAccumulator(_UtilizationRateAccumulatorMixin):
         super().__init__(*args, **kwargs)
         self._lock = threading.Lock()
         self._record_batches = self._init_record_batches()
-        self._current_batch = self._record_batches[0]
+        self._current_idx = 0
 
     # ------------------------------------------------------------------
     # Accumulator API
@@ -899,15 +899,19 @@ class _BufferedDetailAccumulator(_UtilizationRateAccumulatorMixin):
     ):
         super().append(forward_pass_id, gatherer_key, single_pass_data, outputs)
 
+        record = dict(
+            forward_pass_id=forward_pass_id,
+            rank=self._rank,
+            gatherer_key=gatherer_key,
+            **single_pass_data,
+        )
+
         with self._lock:
-            self._current_batch = self._current_batch.append(
-                dict(
-                    forward_pass_id=forward_pass_id,
-                    rank=self._rank,
-                    gatherer_key=gatherer_key,
-                    **single_pass_data,
-                )
-            )
+            num = len(self._record_batches)
+            # Advance past full batches and evict as we go
+            while not self._record_batches[self._current_idx].append(record):
+                self._current_idx = (self._current_idx + 1) % num
+                self._record_batches[self._current_idx].reset()
 
     def reset(self):
         super().reset()
@@ -919,11 +923,12 @@ class _BufferedDetailAccumulator(_UtilizationRateAccumulatorMixin):
         assert output_mode == "file"
 
         with self._lock:
+            num = len(self._record_batches)
             records = []
-            batch = self._current_batch.get_next()
-            for _ in range(len(self._record_batches)):
+            # Walk ring from oldest (idx+1) to newest (idx)
+            for offset in range(1, num + 1):
+                batch = self._record_batches[(self._current_idx + offset) % num]
                 records.extend(batch.get_records())
-                batch = batch.get_next()
 
         output = dict(
             records=records,
@@ -947,11 +952,7 @@ class _BufferedDetailAccumulator(_UtilizationRateAccumulatorMixin):
         P8 = self._server_args.chunked_prefill_size * 8
         bytes_per_record = 4 * P8 * (self._expert_location_metadata.num_layers * 8 + 2)
 
-        buffer_size = records_per_batch * bytes_per_record
-        batches = [_RecordBatch(buffer_size) for _ in range(num_batches)]
-        for i in range(num_batches):
-            batches[i].set_next(batches[(i + 1) % num_batches])
-        return batches
+        return [_RecordBatch(records_per_batch * bytes_per_record) for _ in range(num_batches)]
 
 
 class _DetailAccumulator(_UtilizationRateAccumulatorMixin):
@@ -1143,17 +1144,11 @@ class _RecordBatch:
         self._event = torch.cuda.Event()
 
         self._records: List[Dict[str, Any]] = []
-        self._next: Optional["_RecordBatch"] = None
 
-    def append(self, record: Dict[str, Any], evict: bool = False) -> _RecordBatch:
-        if not evict and not self._segment_fits(record):
-            return self._next.append(record, True)
+    def append(self, record: Dict[str, Any]) -> bool:
+        if not self._segment_fits(record):
+            return False
 
-        # Eviction (TODO: lock check here)
-        if evict and len(self._records) > 0:
-            self._evict_all()
-
-        # Store each tensor sequentially into the underlying segment
         processed: Dict[str, Any] = {}
         for k, v in record.items():
             if not isinstance(v, torch.Tensor):
@@ -1171,24 +1166,14 @@ class _RecordBatch:
                 )
 
         self._records.append(processed)
-        return self
+        return True
 
     def get_records(self):
-        # TODO: invoked by dump, need to lock check
         if len(self._records) > 0:
             self._stream.synchronize()
         return self._records
 
     def reset(self):
-        self._evict_all()
-
-    def set_next(self, next_batch: _RecordBatch):
-        self._next = next_batch
-
-    def get_next(self) -> _RecordBatch:
-        return self._next
-
-    def _evict_all(self):
         self._records.clear()
         self._segment_head = 0
 
