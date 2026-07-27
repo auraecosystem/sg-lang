@@ -107,6 +107,16 @@ class TranscriptionAdapter(ABC):
         """
         return {}
 
+    @property
+    def realtime_slicing_config(self) -> dict:
+        """Model-tuned tail slicing, disabled unless an adapter opts in."""
+        return {}
+
+    @property
+    def realtime_encoder_cache_config(self) -> dict:
+        """Encoder geometry and retained context for window-aligned slicing."""
+        return {}
+
     def postprocess_text(self, text: str) -> str:
         """Strip model-specific markers from raw decoded text.
 

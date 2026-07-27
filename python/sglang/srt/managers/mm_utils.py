@@ -544,6 +544,14 @@ def _acknowledge_deferred_cuda_ipc_cache_hits(
     the equivalent single acknowledgement.  This preserves the fixed-pool
     lifecycle without reintroducing an unnecessary GPU-to-GPU copy.
     """
+    # Windowed audio calls this per item on every cache hit, so return before
+    # touching the parallel group when nothing here holds a deferred IPC slice.
+    deferred_items = [
+        item for item in items if isinstance(item.feature, CudaIpcTensorTransportProxy)
+    ]
+    if not deferred_items:
+        return
+
     parallel = get_parallel()
     if parallel.attn_tp_rank != 0:
         return
@@ -551,8 +559,14 @@ def _acknowledge_deferred_cuda_ipc_cache_hits(
     # The pool's recycler uses ServerArgs.tp_size, so its acknowledgement must
     # match that count even when an attention subgroup is smaller.
     consumer_count = max(getattr(server_args, "tp_size", parallel.attn_tp_size), 1)
-    for item in items:
+    for item in deferred_items:
         item.acknowledge_deferred_cuda_ipc_feature(consumer_count)
+
+
+def _embedding_token_count(embedding: torch.Tensor) -> int:
+    if embedding.ndim == 0 or embedding.shape[-1] == 0:
+        return 0
+    return embedding.numel() // embedding.shape[-1]
 
 
 def _get_chunked_embedding_full(
@@ -565,12 +579,22 @@ def _get_chunked_embedding_full(
     device: torch.device,
 ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
     """
-    Fallback: encode all items at once, cache combined result, extract chunk.
+    Fallback: encode all items at once, cache the combined result when stable,
+    then extract the requested chunk.
     Used for non-bundled items or EVS results.
     """
     item_hashes = [item.hash for item in embedding_items_per_req]
     embedding_items_hash = MultiModalStaticCache.combine_hashes(item_hashes)
-    embedding_per_req = embedding_cache.get(item_hashes)
+    use_cache = all(item.use_embedding_cache for item in embedding_items_per_req)
+    embedding_per_req = embedding_cache.get(item_hashes) if use_cache else None
+    expected_tokens = sum(end - start + 1 for start, end in items_offset)
+    if (
+        isinstance(embedding_per_req, EmbeddingResult)
+        and not isinstance(embedding_per_req, EVSEmbeddingResult)
+        and _embedding_token_count(embedding_per_req.embedding) != expected_tokens
+    ):
+        embedding_cache.free(embedding_items_hash, None)
+        embedding_per_req = None
 
     if embedding_per_req is None:
         if not _can_skip_pre_embed_feature_move(data_embedding_func):
@@ -585,7 +609,8 @@ def _get_chunked_embedding_full(
             if isinstance(embedding, torch.Tensor)
             else embedding
         )
-        embedding_cache.set(embedding_items_hash, embedding_per_req)
+        if use_cache:
+            embedding_cache.set(embedding_items_hash, embedding_per_req)
     else:
         _acknowledge_deferred_cuda_ipc_cache_hits(embedding_items_per_req)
 
@@ -611,8 +636,8 @@ def _get_chunked_embedding_full(
 
 
 @dataclass
-class PerImageRequestInfo:
-    """Metadata for a single request using the per-image encoding path."""
+class PerItemRequestInfo:
+    """Scheduler metadata for independently encodable items in one request."""
 
     req_idx: int
     items: List[MultimodalDataItem]
@@ -622,66 +647,109 @@ class PerImageRequestInfo:
     overlapping: List[Tuple[int, MultimodalDataItem, int, int]] = field(
         default_factory=list
     )
+    embeddings: Dict[int, torch.Tensor] = field(default_factory=dict)
 
 
-def _batch_encode_per_image_misses(
+def _batch_encode_per_item_misses(
     data_embedding_func: DataEmbeddingFunc,
-    per_image_requests: List[PerImageRequestInfo],
+    requests: List[PerItemRequestInfo],
     device: torch.device,
-) -> Dict[int, torch.Tensor]:
-    """
-    Collect cache misses across ALL per-image requests, deduplicate by hash,
-    encode in a single ViT call, and populate the cache.
+) -> None:
+    """Encode cache misses together while keeping mutable items request-local.
 
-    Returns:
-        hash_to_embedding: mapping from item.hash to its full embedding tensor.
+    Misses are keyed so that cacheable items sharing a hash encode once for the
+    whole batch, while a mutable item (``use_embedding_cache=False``) gets a
+    request-local key and is never read from or written to the shared cache.
     """
-    unique_misses: Dict[int, Tuple[MultimodalDataItem, int]] = {}
-    hash_to_embedding: Dict[int, torch.Tensor] = {}
+    misses: Dict[Any, Tuple[MultimodalDataItem, int]] = {}
+    consumers: Dict[Any, List[Tuple[PerItemRequestInfo, int]]] = defaultdict(list)
 
-    # Phase 1a: find overlapping items per request and collect cache misses
-    for req_info in per_image_requests:
-        chunk_start = req_info.extend_prefix_len
-        chunk_end = chunk_start + req_info.extend_seq_len  # exclusive
-        overlapping = []
-        if req_info.extend_seq_len > 0:
-            for idx, (item, (start, end)) in enumerate(
-                zip(req_info.items, req_info.items_offset)
+    for request in requests:
+        chunk_start = request.extend_prefix_len
+        chunk_end = chunk_start + request.extend_seq_len
+        if request.extend_seq_len > 0:
+            request.overlapping = [
+                (idx, item, start, end)
+                for idx, (item, (start, end)) in enumerate(
+                    zip(request.items, request.items_offset)
+                )
+                if end >= chunk_start and start < chunk_end
+            ]
+
+        for idx, item, start, end in request.overlapping:
+            expected_tokens = end - start + 1
+            cached = (
+                embedding_cache.get_single(item.hash)
+                if item.use_embedding_cache
+                else None
+            )
+            if (
+                cached is not None
+                and _embedding_token_count(cached.embedding) != expected_tokens
             ):
-                if end >= chunk_start and start < chunk_end:
-                    overlapping.append((idx, item, start, end))
-        req_info.overlapping = overlapping
-
-        for _idx, item, start, end in overlapping:
-            if item.hash in hash_to_embedding:
-                continue
-            cached = embedding_cache.get_single(item.hash)
+                embedding_cache.free(item.hash, None)
+                cached = None
             if cached is not None:
-                hash_to_embedding[item.hash] = cached.embedding
-            elif item.hash not in unique_misses:
-                token_count = end - start + 1
-                unique_misses[item.hash] = (item, token_count)
+                request.embeddings[idx] = cached.embedding
+                _acknowledge_deferred_cuda_ipc_cache_hits([item])
+                continue
 
-    # Phase 1b: single ViT call for all unique cache misses
-    if unique_misses:
-        ordered_hashes = list(unique_misses.keys())
-        miss_items = [unique_misses[h][0] for h in ordered_hashes]
-        token_counts = [unique_misses[h][1] for h in ordered_hashes]
+            # Token count joins the key so a stale-geometry duplicate cannot
+            # reuse an encode sized for a different offset span.
+            key = (
+                (item.hash, expected_tokens)
+                if item.use_embedding_cache
+                else (id(request), idx)
+            )
+            if key in misses:
+                # Not passed to the encoder, so release any deferred IPC feature
+                # just as for a cache hit.
+                _acknowledge_deferred_cuda_ipc_cache_hits([item])
+            else:
+                misses[key] = (item, expected_tokens)
+            consumers[key].append((request, idx))
 
-        if not _can_skip_pre_embed_feature_move(data_embedding_func):
-            _move_items_to_device(miss_items, device)
-        all_miss_embedding = data_embedding_func(miss_items)
-        all_miss_embedding = all_miss_embedding.reshape(
-            -1, all_miss_embedding.shape[-1]
+    if not misses:
+        return
+
+    miss_items = [item for item, _ in misses.values()]
+    miss_token_counts = [tokens for _, tokens in misses.values()]
+    if not _can_skip_pre_embed_feature_move(data_embedding_func):
+        _move_items_to_device(miss_items, device)
+    all_miss_embeddings = data_embedding_func(miss_items)
+
+    if isinstance(all_miss_embeddings, list):
+        # Per-item embeddings: no split needed, and each cache entry owns its
+        # storage (a torch.split view would pin the whole concatenated buffer
+        # for as long as any single item stays cached).
+        if len(all_miss_embeddings) != len(miss_items):
+            raise RuntimeError(
+                "Multimodal encoder returned the wrong number of per-item "
+                f"embeddings: expected={len(miss_items)}, "
+                f"actual={len(all_miss_embeddings)}"
+            )
+        split_embeddings = [
+            embedding.reshape(-1, embedding.shape[-1])
+            for embedding in all_miss_embeddings
+        ]
+    else:
+        all_miss_embeddings = all_miss_embeddings.reshape(
+            -1, all_miss_embeddings.shape[-1]
         )
-
-        split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
-        for h, emb in zip(ordered_hashes, split_embeddings):
-            embedding_cache.set(h, EmbeddingResult(embedding=emb))
-            # Keep a local ref (no extra GPU memory) so assembly never fails due to LRU eviction.
-            hash_to_embedding[h] = emb
-
-    return hash_to_embedding
+        expected_tokens = sum(miss_token_counts)
+        if all_miss_embeddings.shape[0] != expected_tokens:
+            raise RuntimeError(
+                "Multimodal encoder output does not match per-item token geometry: "
+                f"expected={expected_tokens}, actual={all_miss_embeddings.shape[0]}"
+            )
+        split_embeddings = torch.split(all_miss_embeddings, miss_token_counts, dim=0)
+    for (key, (item, _)), embedding in zip(misses.items(), split_embeddings):
+        if item.use_embedding_cache:
+            embedding_cache.set(item.hash, EmbeddingResult(embedding=embedding))
+        # Keep direct references so an LRU eviction during this batch cannot
+        # invalidate assembly for another request sharing the same item.
+        for request, idx in consumers[key]:
+            request.embeddings[idx] = embedding
 
 
 def _get_chunked_embedding_by_item(
@@ -692,102 +760,35 @@ def _get_chunked_embedding_by_item(
     extend_seq_len: int,
     device: torch.device,
 ) -> Optional[torch.Tensor]:
-    """
-    Per-image chunk-aware encoding for one request.
-    Items must already be split per-image (each item has exactly one offset).
-    """
-    chunk_start = extend_prefix_len
-    chunk_end = extend_prefix_len + extend_seq_len  # exclusive
-
-    if extend_seq_len <= 0:
-        return None
-
-    overlapping = []
-    for idx, (item, (start, end)) in enumerate(
-        zip(embedding_items_per_req, items_offset)
-    ):
-        if end >= chunk_start and start < chunk_end:
-            overlapping.append((idx, item, start, end))
-
-    if not overlapping:
-        return None
-
-    cached_embeddings = {}
-    miss_items = []
-    for idx, item, start, end in overlapping:
-        cached = embedding_cache.get_single(item.hash)
-        if cached is not None:
-            cached_embeddings[idx] = cached.embedding
-            _acknowledge_deferred_cuda_ipc_cache_hits([item])
-        else:
-            miss_items.append((idx, item, start, end))
-
-    if miss_items:
-        miss_item_list = [item for _, item, _, _ in miss_items]
-        if not _can_skip_pre_embed_feature_move(data_embedding_func):
-            _move_items_to_device(miss_item_list, device)
-        all_miss_embedding = data_embedding_func(miss_item_list)
-
-        if isinstance(all_miss_embedding, list):
-            # Per-item embeddings: no split needed, and each cache entry owns
-            # its storage (a torch.split view would pin the whole concatenated
-            # buffer for as long as any single item stays cached).
-            assert len(all_miss_embedding) == len(miss_items), (
-                f"per-item embedding count {len(all_miss_embedding)} != "
-                f"cache-miss item count {len(miss_items)}"
-            )
-            split_embeddings = [
-                emb.reshape(-1, emb.shape[-1]) for emb in all_miss_embedding
-            ]
-        else:
-            all_miss_embedding = all_miss_embedding.reshape(
-                -1, all_miss_embedding.shape[-1]
-            )
-            # Split output by per-item token count
-            token_counts = [end - start + 1 for _, _, start, end in miss_items]
-            split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
-
-        for (idx, item, _, _), emb in zip(miss_items, split_embeddings):
-            cached_embeddings[idx] = emb
-            embedding_cache.set(item.hash, EmbeddingResult(embedding=emb))
-
-    chunk_slices = []
-    for idx, _, start, end in overlapping:
-        emb = cached_embeddings[idx]
-        overlap_start = max(start, chunk_start)
-        overlap_end = min(end, chunk_end - 1)  # inclusive
-        local_start = overlap_start - start
-        local_end = overlap_end - start + 1  # exclusive for slicing
-        chunk_slices.append(emb[local_start:local_end])
-
-    return torch.cat(chunk_slices, dim=0)
+    """Encode one request separately on backends that avoid cross-request batches."""
+    request = PerItemRequestInfo(
+        req_idx=0,
+        items=embedding_items_per_req,
+        items_offset=items_offset,
+        extend_prefix_len=extend_prefix_len,
+        extend_seq_len=extend_seq_len,
+    )
+    _batch_encode_per_item_misses(data_embedding_func, [request], device)
+    return _assemble_per_item_chunk(request)
 
 
-def _assemble_per_image_chunk(
-    overlapping: List[Tuple[int, MultimodalDataItem, int, int]],
-    hash_to_embedding: Dict[int, torch.Tensor],
-    extend_prefix_len: int,
-    extend_seq_len: int,
+def _assemble_per_item_chunk(
+    request: PerItemRequestInfo,
 ) -> Optional[torch.Tensor]:
-    """
-    Assemble the chunk embedding for one request from pre-computed embeddings.
-    All overlapping items must already have their embeddings in hash_to_embedding.
-    """
-    if not overlapping:
+    """Assemble a request chunk from cached and newly encoded item embeddings."""
+    if not request.overlapping:
         return None
 
-    chunk_start = extend_prefix_len
-    chunk_end = extend_prefix_len + extend_seq_len  # exclusive
-
+    chunk_start = request.extend_prefix_len
+    chunk_end = chunk_start + request.extend_seq_len
     chunk_slices = []
-    for _idx, item, start, end in overlapping:
-        emb = hash_to_embedding[item.hash]  # shape: (end - start + 1, hidden)
+    for idx, _, start, end in request.overlapping:
+        embedding = request.embeddings[idx]
         overlap_start = max(start, chunk_start)
-        overlap_end = min(end, chunk_end - 1)  # inclusive
+        overlap_end = min(end, chunk_end - 1)
         local_start = overlap_start - start
-        local_end = overlap_end - start + 1  # exclusive for slicing
-        chunk_slices.append(emb[local_start:local_end])
-
+        local_end = overlap_end - start + 1
+        chunk_slices.append(embedding[local_start:local_end])
     return torch.cat(chunk_slices, dim=0)
 
 
@@ -800,18 +801,12 @@ def _get_chunked_prefill_embedding(
     items_offset_list: List[List[Tuple[int, int]]],
     input_ids: torch.Tensor,
 ) -> tuple[torch.Tensor | None, torch.Tensor]:
-    """
-    Chunked prefill embedding: encode items across all requests and extract
-    per-request chunks. Images from all requests are batched into a single
-    ViT call for efficiency.
-    """
+    """Encode item cache misses in a batch, then assemble request chunks."""
     device = input_ids.device
     # FIXME(Xinyuan): temporary workaround for eagle3
     max_iterations = min(len(items_size) - 1, len(prefix_length))
-
-    # Phase 0: classify requests into per-image vs full/EVS path
-    per_image_requests = []  # batched ViT encoding
-    full_path_requests = []  # per-request encoding (EVS etc.)
+    per_item_requests: List[PerItemRequestInfo] = []
+    full_path_requests: List[PerItemRequestInfo] = []
     all_chunks: List[Tuple[int, torch.Tensor]] = []
 
     for i in range(max_iterations):
@@ -830,7 +825,7 @@ def _get_chunked_prefill_embedding(
         if all(offset_end < prefix_length[i] for _, offset_end in items_offset):
             continue
 
-        req_info = PerImageRequestInfo(
+        req_info = PerItemRequestInfo(
             req_idx=i,
             items=embedding_items_per_req,
             items_offset=items_offset,
@@ -838,10 +833,10 @@ def _get_chunked_prefill_embedding(
             extend_seq_len=extend_seq_len,
         )
 
-        is_per_image = all(len(item.offsets) == 1 for item in embedding_items_per_req)
-        if is_per_image:
+        is_per_item = all(len(item.offsets) == 1 for item in embedding_items_per_req)
+        if is_per_item:
             if _is_hip or _is_npu:
-                # ROCm CI regressed with one large cross-request ViT batch; keep
+                # ROCm CI regressed with one large cross-request encoder batch; keep
                 # the previous per-request path on HIP while CUDA uses batching.
                 chunk = _get_chunked_embedding_by_item(
                     data_embedding_func,
@@ -854,25 +849,15 @@ def _get_chunked_prefill_embedding(
                 if chunk is not None:
                     all_chunks.append((i, chunk))
             else:
-                per_image_requests.append(req_info)
+                per_item_requests.append(req_info)
         else:
             full_path_requests.append(req_info)
 
-    # Phase 1: batch encode all per-image cache misses in ONE ViT call
-    hash_to_embedding: Dict[int, torch.Tensor] = {}
-    if per_image_requests:
-        hash_to_embedding = _batch_encode_per_image_misses(
-            data_embedding_func, per_image_requests, device
-        )
+    if per_item_requests:
+        _batch_encode_per_item_misses(data_embedding_func, per_item_requests, device)
 
-    # Phase 2: assemble per-request chunks in original request order
-    for req_info in per_image_requests:
-        chunk = _assemble_per_image_chunk(
-            req_info.overlapping,
-            hash_to_embedding,
-            req_info.extend_prefix_len,
-            req_info.extend_seq_len,
-        )
+    for req_info in per_item_requests:
+        chunk = _assemble_per_item_chunk(req_info)
         if chunk is not None:
             all_chunks.append((req_info.req_idx, chunk))
 
@@ -889,11 +874,10 @@ def _get_chunked_prefill_embedding(
         if chunk_embedding is not None:
             all_chunks.append((req_info.req_idx, chunk_embedding))
 
-    # Sort by original request index to maintain correct output order
     all_chunks.sort(key=lambda x: x[0])
     embedding_list = [chunk for _, chunk in all_chunks]
 
-    if len(embedding_list) == 0:
+    if not embedding_list:
         return None, input_ids
     return torch.concat(embedding_list, dim=0), input_ids
 
@@ -1485,6 +1469,20 @@ def hash_feature(f):
             return f.precomputed_hash
         return tensor_hash([f.tensor])
     return data_hash(f)
+
+
+def hash_mm_item(feature_hash: int, modality: Modality, offsets: Optional[list]) -> int:
+    """Bind multimodal content identity to its encoder-token geometry."""
+    hasher = hashlib.sha256()
+    hasher.update(b"sglang-mm-item-v2\0")
+    hasher.update(modality.name.encode("ascii"))
+    hasher.update(feature_hash.to_bytes(8, byteorder="big", signed=False))
+    for start, end in offsets or ():
+        token_count = int(end) - int(start) + 1
+        if token_count <= 0:
+            raise ValueError(f"Invalid multimodal item offset: {(start, end)}")
+        hasher.update(token_count.to_bytes(8, byteorder="big", signed=False))
+    return int.from_bytes(hasher.digest()[:8], byteorder="big", signed=False)
 
 
 def extend_mrope_positions_for_retracted_request(

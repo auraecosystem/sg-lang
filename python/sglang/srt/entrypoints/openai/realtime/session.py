@@ -9,16 +9,13 @@ commit-only delta emission.
 from __future__ import annotations
 
 import asyncio
-import io
 import json
 import logging
 import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
-import numpy as np
 import pybase64
-import soundfile as sf
 from fastapi import WebSocket, WebSocketDisconnect
 from openai.types.realtime import (
     ConversationItemCreatedEvent,
@@ -54,6 +51,13 @@ from openai.types.realtime.realtime_error import RealtimeError
 from pydantic import BaseModel, ValidationError
 
 from sglang.srt.entrypoints.openai.protocol import TranscriptionRequest
+from sglang.srt.entrypoints.openai.realtime.asr_processor import (
+    RealtimeASRProcessor,
+)
+from sglang.srt.entrypoints.openai.realtime.audio_buffer import (
+    PCM_SAMPLE_WIDTH,
+    resample_to_target_rate,
+)
 from sglang.srt.entrypoints.openai.realtime.protocol import (
     DEFAULT_INPUT_SAMPLE_RATE,
     SUPPORTED_INPUT_SAMPLE_RATES,
@@ -63,10 +67,9 @@ from sglang.srt.entrypoints.openai.realtime.protocol import (
     TranscriptionSessionConfig,
 )
 from sglang.srt.entrypoints.openai.streaming_asr import (
-    StreamingASRState,
+    is_cjk_char,
     needs_space,
     normalize_whitespace,
-    process_asr_chunk,
 )
 from sglang.srt.entrypoints.openai.transcription_adapters.base import (
     TranscriptionAdapter,
@@ -78,32 +81,8 @@ from sglang.srt.utils import random_uuid
 logger = logging.getLogger(__name__)
 
 
-# PCM16: 16-bit samples → 2 bytes each. Used for frame-length validation
-# and bytes/sec arithmetic against `np.frombuffer(..., dtype=np.int16)` below.
-_SAMPLE_WIDTH = 2
-
-
-def _resample_to_target_rate(pcm: bytes, src_rate: int, target_rate: int) -> bytes:
-    if src_rate == target_rate or not pcm:
-        return pcm
-    import torch
-    import torchaudio
-
-    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    audio = torch.from_numpy(samples).unsqueeze(0)
-    audio = torchaudio.functional.resample(
-        audio, orig_freq=src_rate, new_freq=target_rate
-    )
-    samples = audio.squeeze(0).numpy()
-    # Clip to int16 range via 2^15 - 1 so a clipped 1.0 stays representable.
-    return (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
-
-
-def _pcm_to_wav(pcm: bytes, sample_rate: int) -> bytes:
-    samples = np.frombuffer(pcm, dtype=np.int16)
-    buf = io.BytesIO()
-    sf.write(buf, samples, sample_rate, format="WAV")
-    return buf.getvalue()
+_DEFERRED_SENTENCE_PUNCT = frozenset(".!?。！？")
+_CJK_SENTENCE_PUNCT = frozenset("。！？")
 
 
 _CLIENT_EVENT_TYPES: Dict[str, type] = {
@@ -115,8 +94,6 @@ _CLIENT_EVENT_TYPES: Dict[str, type] = {
 
 
 def _parse_client_event(raw: Dict[str, Any]) -> Optional[BaseModel]:
-    """Parse, returning None if type is unknown. Raises ValidationError on
-    a malformed payload of a known type."""
     cls = _CLIENT_EVENT_TYPES.get(raw.get("type"))
     if cls is None:
         return None
@@ -125,11 +102,6 @@ def _parse_client_event(raw: Dict[str, Any]) -> Optional[BaseModel]:
 
 @dataclass
 class _SessionConfig:
-    """Session-level configuration negotiated via session.update: audio
-    input format, requested language, sampling params. Persists until
-    the session ends; ``configured`` gates audio-frame handling so the
-    server doesn't run inference on PCM sent before session.update."""
-
     input_sample_rate: int = DEFAULT_INPUT_SAMPLE_RATE
     language: Optional[str] = None
     client_model: Optional[str] = None
@@ -138,37 +110,37 @@ class _SessionConfig:
 
 
 @dataclass
-class _AudioState:
-    """Per-item audio state: PCM buffer accumulated from
-    input_audio_buffer.append, the chunked ASR rollback state, and the
-    static buffer-size limits set at __init__. pcm_buffer / state /
-    last_inference_offset reset on commit-roll and clear; the size limits
-    stay constant for the session's lifetime."""
-
-    max_buffer_bytes: int
-    chunk_size_bytes: int
-    state: StreamingASRState
-    pcm_buffer: bytearray = field(default_factory=bytearray)
-    last_inference_offset: int = 0
-
-
-@dataclass
-class _ItemState:
-    """Per-item conversation-item ids and the wire-formatted deltas
-    emitted so far for the current item. current_item_id is reserved at
-    __init__ and only announced to the client by
-    input_audio_buffer.committed."""
-
+class _TranscriptionOutputState:
     current_item_id: str
     previous_item_id: Optional[str] = None
     emitted_deltas: List[str] = field(default_factory=list)
+    pending_sentence_punctuation: str = ""
+
+
+def split_trailing_sentence_punctuation(delta: str) -> tuple[str, str]:
+    end = len(delta.rstrip())
+    start = end
+    while start > 0 and delta[start - 1] in _DEFERRED_SENTENCE_PUNCT:
+        start -= 1
+    if start == end:
+        return delta, ""
+    return delta[:start].rstrip(), delta[start:end]
+
+
+def should_emit_pending_sentence_punctuation(pending: str, next_delta: str) -> bool:
+    next_delta = next_delta.lstrip()
+    if not next_delta:
+        return True
+    first = next_delta[0]
+    # CJK has no case: after a deferred CJK sentence ender, a same-script
+    # next delta means the boundary re-transcription continued the clause.
+    # A pending Latin '.' before CJK text still flushes (language switch).
+    if pending and pending[-1] in _CJK_SENTENCE_PUNCT and is_cjk_char(first):
+        return False
+    return not (first.isalpha() and first.islower())
 
 
 class RealtimeConnection:
-    """One realtime transcription session. Drives the WS receive loop,
-    dispatches typed client events to the matching _on_* handler, and
-    triggers chunked ASR inference at audio buffer thresholds."""
-
     def __init__(
         self,
         websocket: WebSocket,
@@ -177,33 +149,23 @@ class RealtimeConnection:
         server_args: ServerArgs,
     ) -> None:
         self.websocket = websocket
-        self.tokenizer_manager = tokenizer_manager
         self.adapter = adapter
         self.server_args = server_args
 
         self.session_id = f"sess_{random_uuid()}"
         self._current_client_event_id: Optional[str] = None
 
-        self.model_sample_rate = adapter.model_sample_rate
-        self.bytes_per_second = self.model_sample_rate * _SAMPLE_WIDTH
-        self.max_buffer_seconds = server_args.asr_max_buffer_seconds
-
         self.config = _SessionConfig()
-
-        state = StreamingASRState(**adapter.chunked_streaming_config)
-        chunk_size_bytes = int(state.chunk_size_sec * self.bytes_per_second)
-        if chunk_size_bytes <= 0:
-            raise RuntimeError(
-                f"adapter.chunked_streaming_config produced non-positive "
-                f"chunk_size_sec; got {state.chunk_size_sec!r}"
-            )
-        self.audio = _AudioState(
-            max_buffer_bytes=self.max_buffer_seconds * self.bytes_per_second,
-            chunk_size_bytes=chunk_size_bytes,
-            state=state,
+        self.asr_processor = RealtimeASRProcessor(
+            tokenizer_manager=tokenizer_manager,
+            adapter=adapter,
+            server_args=server_args,
         )
+        self.asr_state = self.asr_processor.create_state()
+        self.model_sample_rate = self.asr_processor.model_sample_rate
+        self.max_buffer_seconds = self.asr_processor.max_buffer_seconds
 
-        self.item = _ItemState(current_item_id=f"item_{random_uuid()}")
+        self.output = _TranscriptionOutputState(current_item_id=f"item_{random_uuid()}")
 
     async def run(self) -> None:
         await self._send(
@@ -226,17 +188,10 @@ class RealtimeConnection:
                     "Internal server error",
                     error_type="server_error",
                 )
-            except (WebSocketDisconnect, RuntimeError) as e:
-                logger.debug(
-                    "[realtime] failed to notify client of unexpected error: %s",
-                    e,
-                )
+            except (WebSocketDisconnect, RuntimeError):
+                pass
 
     async def _run_loop(self) -> None:
-        """Receive-and-dispatch loop. Validation errors emit an error event
-        and continue; fatal append-path errors (buffer overflow, append-time
-        inference failure) close the WebSocket and terminate the loop.
-        """
         while True:
             self._current_client_event_id = None
             message = await self.websocket.receive()
@@ -289,7 +244,6 @@ class RealtimeConnection:
                 return
 
     async def _dispatch(self, event: BaseModel) -> bool:
-        """Returns True if the session should terminate."""
         if isinstance(event, InputAudioBufferAppendEvent):
             return await self._on_input_audio_buffer_append(event)
         if isinstance(event, SessionUpdateEvent):
@@ -303,10 +257,7 @@ class RealtimeConnection:
     async def _on_session_update(self, event: SessionUpdateEvent) -> None:
         cfg = event.session
 
-        # Normalize audio to an empty input cfg if absent so downstream
-        # `audio.X is not None` reads as a business rule, not an existence check.
-        # transcription stays nullable so partial-update can detect whether
-        # the client sent the block.
+        # Keep `transcription` nullable so partial updates can detect it.
         audio = (
             cfg.audio.input if cfg.audio else None
         ) or TranscriptionSessionAudioInput()
@@ -349,11 +300,10 @@ class RealtimeConnection:
             )
             return
 
-        new_rate = self.config.input_sample_rate  # default: keep current
+        new_rate = self.config.input_sample_rate
         fmt = audio.format
         if fmt is not None:
             if not isinstance(fmt, AudioPCM):
-                # G.711 (pcmu / pcma): not implemented.
                 await self._send_error(
                     "not_supported",
                     f"audio.input.format.type must be 'audio/pcm'; "
@@ -373,7 +323,7 @@ class RealtimeConnection:
             # Changing the rate mid-item would leave already-buffered PCM
             # at the old rate mixed with new audio at the new rate, so
             # require the client to commit or clear before switching.
-            if new_rate != self.config.input_sample_rate and self.audio.pcm_buffer:
+            if new_rate != self.config.input_sample_rate and self.asr_state.has_audio:
                 await self._send_error(
                     "invalid_state",
                     "Cannot change audio.input.format.rate while audio is "
@@ -382,7 +332,6 @@ class RealtimeConnection:
                 )
                 return
 
-        # Mutation pass — no early returns past this point.
         self.config.input_sample_rate = new_rate
         if transcription is not None:
             self.config.client_model = transcription.model
@@ -392,7 +341,6 @@ class RealtimeConnection:
         )
         self.config.configured = True
 
-        # Side effects: log + ack.
         if cfg.include:
             logger.info(
                 "[realtime] %s: include[] received but not implemented; ignoring: %s",
@@ -419,15 +367,12 @@ class RealtimeConnection:
     async def _on_input_audio_buffer_append(
         self, event: InputAudioBufferAppendEvent
     ) -> bool:
-        """Returns True if the session should terminate (buffer overflow or
-        append-time inference failure)."""
         if not self.config.configured:
             await self._send_error(
                 "invalid_state", "Send session.update before audio frames"
             )
             return False
 
-        # Empty audio is a no-op (heartbeat frames); skip b64decode.
         if not event.audio:
             return False
 
@@ -439,46 +384,43 @@ class RealtimeConnection:
             )
             return False
 
-        if len(data) % _SAMPLE_WIDTH != 0:
+        if len(data) % PCM_SAMPLE_WIDTH != 0:
             await self._send_error(
                 "invalid_audio_format",
-                f"PCM16 frame length must be a multiple of {_SAMPLE_WIDTH} bytes",
+                f"PCM16 frame length must be a multiple of {PCM_SAMPLE_WIDTH} bytes",
             )
             return False
 
         # Estimate post-resample size before resampling so oversized frames fail early.
-        src_samples = len(data) // _SAMPLE_WIDTH
+        src_samples = len(data) // PCM_SAMPLE_WIDTH
         target_samples = math.ceil(
             src_samples * self.model_sample_rate / self.config.input_sample_rate
         )
         if (
-            len(self.audio.pcm_buffer) + target_samples * _SAMPLE_WIDTH
-            > self.audio.max_buffer_bytes
+            self.asr_state.audio.received_bytes + target_samples * PCM_SAMPLE_WIDTH
+            > self.asr_state.audio.max_buffer_bytes
         ):
             # Close 1009 ("message too big") so clients can distinguish
             # session-resource exhaustion from a normal close.
             await self._send_error_and_close(
                 "buffer_overflow",
                 f"Accumulated audio exceeded {self.max_buffer_seconds}s; "
-                f"client is sending faster than inference can keep up",
+                f"commit or clear before sending more audio",
                 close_code=1009,
             )
             return True
 
         if self.config.input_sample_rate != self.model_sample_rate:
             data = await asyncio.to_thread(
-                _resample_to_target_rate,
+                resample_to_target_rate,
                 data,
                 self.config.input_sample_rate,
                 self.model_sample_rate,
             )
-        self.audio.pcm_buffer.extend(data)
-
-        new_audio_bytes = len(self.audio.pcm_buffer) - self.audio.last_inference_offset
-        if new_audio_bytes >= self.audio.chunk_size_bytes:
+        self.asr_state.audio.append_pcm(data)
+        if self.asr_state.should_infer:
             ok = await self._run_inference(is_last=False)
             if not ok:
-                # WS already closed inside _run_inference.
                 return True
         return False
 
@@ -488,17 +430,17 @@ class RealtimeConnection:
         if not self.config.configured:
             await self._send_error("invalid_state", "Send session.update before commit")
             return
-        if not self.audio.pcm_buffer and not self.audio.state.full_transcript:
+        if not self.asr_state.has_audio and not self.asr_state.has_transcript:
             await self._send_error(
                 "invalid_state", "Cannot commit an empty audio buffer"
             )
             return
 
-        has_new_audio = len(self.audio.pcm_buffer) > self.audio.last_inference_offset
-        item_id = self.item.current_item_id
-        prev_item_id = self.item.previous_item_id
+        has_new_audio = self.asr_state.has_new_audio
+        item_id = self.output.current_item_id
+        prev_item_id = self.output.previous_item_id
 
-        partial_transcript = normalize_whitespace("".join(self.item.emitted_deltas))
+        partial_transcript = normalize_whitespace("".join(self.output.emitted_deltas))
 
         await self._send(
             InputAudioBufferCommittedEvent(
@@ -527,25 +469,26 @@ class RealtimeConnection:
             )
         )
 
-        # Capture pcm duration before `_start_next_item()` runs: starting
-        # the next item clears pcm_buffer, so reading it after gives 0.
-        pcm_duration_seconds = len(self.audio.pcm_buffer) / self.bytes_per_second
+        # Capture PCM duration before `_start_next_item()` clears the absolute
+        # byte counters for the next item.
+        pcm_duration_seconds = self.asr_processor.duration_seconds(self.asr_state)
 
         if has_new_audio:
             ok = await self._run_inference(is_last=True)
             if not ok:
-                # _run_inference already emitted transcription.failed and
-                # rolled the item; don't also emit completed.
                 return
-        elif self.audio.state.full_transcript:
+        elif self.asr_state.has_transcript:
             # Audio length was exactly a chunk_size_bytes multiple. Flush
             # the tail tokens update() held back.
-            tail = self.audio.state.finalize()
-            await self._emit_transcription_delta(tail)
+            await self._emit_transcription_delta(
+                self.asr_processor.finalize(self.asr_state)
+            )
 
-        # Build from emitted_deltas, not state.full_transcript: prefix injection
-        # means the last chunk's full_transcript is only the continuation tail.
-        transcript = normalize_whitespace("".join(self.item.emitted_deltas))
+        await self._flush_pending_sentence_punctuation()
+
+        # Transcript state may retain only the latest hypothesis or pending
+        # suffix; emitted deltas are the authoritative wire transcript.
+        transcript = normalize_whitespace("".join(self.output.emitted_deltas))
 
         await self._send(
             ConversationItemInputAudioTranscriptionCompletedEvent(
@@ -565,13 +508,9 @@ class RealtimeConnection:
     async def _on_input_audio_buffer_clear(
         self, event: InputAudioBufferClearEvent
     ) -> None:
-        # Reserve a fresh current_item_id so post-clear pre-commit deltas
-        # don't share an item_id with deltas the client already received
-        # for the abandoned audio. previous_item_id is NOT touched — the
-        # cleared item was never committed, so the prior-commit chain
-        # shouldn't include it.
+        # Use a fresh item id for post-clear pre-commit deltas.
         self._reset_inference_state()
-        self.item.current_item_id = f"item_{random_uuid()}"
+        self.output.current_item_id = f"item_{random_uuid()}"
         await self._send(
             InputAudioBufferClearedEvent(
                 event_id=f"event_{random_uuid()}", type="input_audio_buffer.cleared"
@@ -579,96 +518,109 @@ class RealtimeConnection:
         )
 
     async def _run_inference(self, is_last: bool) -> bool:
-        """Run ASR on the current cumulative buffer. Returns False on failure:
-        commit-time emits transcription.failed and rolls the item; append-time
-        emits a generic error envelope and closes the WebSocket."""
-        wav_data = await asyncio.to_thread(
-            _pcm_to_wav, bytes(self.audio.pcm_buffer), self.model_sample_rate
-        )
         try:
-            delta = await process_asr_chunk(
-                tokenizer_manager=self.tokenizer_manager,
-                adapter=self.adapter,
-                state=self.audio.state,
-                audio_data=wav_data,
-                sampling_params=self.config.sampling_params,
+            deltas = await self.asr_processor.process(
+                self.asr_state,
                 is_last=is_last,
+                sampling_params=self.config.sampling_params,
             )
         except Exception:
-            logger.exception(
-                "[realtime] inference failed: session=%s item=%s buffer_bytes=%d",
-                self.session_id,
-                self.item.current_item_id,
-                len(self.audio.pcm_buffer),
+            return await self._handle_inference_failure(is_last)
+        for delta in deltas:
+            await self._emit_transcription_delta(
+                delta.text,
+                defer_trailing_sentence_punctuation=(
+                    delta.defer_trailing_sentence_punctuation
+                ),
             )
-            if is_last:
-                # Commit-time failure: committed + created already emitted,
-                # so the item exists client-side and transcription.failed
-                # can reference it. Wire message is hardcoded "Transcription
-                # failed" — don't leak backend traces to the client; full
-                # error is in the logger.exception above.
-                await self._send(
-                    ConversationItemInputAudioTranscriptionFailedEvent(
-                        event_id=f"event_{random_uuid()}",
-                        type="conversation.item.input_audio_transcription.failed",
-                        item_id=self.item.current_item_id,
-                        content_index=0,
-                        error=TranscriptionFailedError(
-                            type="server_error",
-                            code="inference_failed",
-                            message="Transcription failed",
-                        ),
-                    )
-                )
-                self._start_next_item()
-            else:
-                # Append-time failure: the item isn't visible client-side
-                # yet (committed/created fire at commit), so
-                # transcription.failed would reference a ghost id.
-                await self._send_error_and_close(
-                    "inference_failed",
-                    "Transcription failed",
-                    close_code=1011,
-                )
-            return False
-
-        self.audio.last_inference_offset = len(self.audio.pcm_buffer)
-        await self._emit_transcription_delta(delta)
         return True
 
-    async def _emit_transcription_delta(self, delta: str) -> None:
-        """emitted_deltas stores wire-formatted text (with leading
-        boundary spaces baked in), so "".join(...) reconstructs the
-        cumulative transcript verbatim."""
+    async def _handle_inference_failure(self, is_last: bool) -> bool:
+        """Send the correct failure signal for append-time vs commit-time errors."""
+        logger.exception(
+            "[realtime] inference failed: session=%s item=%s buffer_bytes=%d",
+            self.session_id,
+            self.output.current_item_id,
+            self.asr_state.audio.resident_bytes,
+        )
+        if is_last:
+            await self._send(
+                ConversationItemInputAudioTranscriptionFailedEvent(
+                    event_id=f"event_{random_uuid()}",
+                    type="conversation.item.input_audio_transcription.failed",
+                    item_id=self.output.current_item_id,
+                    content_index=0,
+                    error=TranscriptionFailedError(
+                        type="server_error",
+                        code="inference_failed",
+                        message="Transcription failed",
+                    ),
+                )
+            )
+            self._start_next_item()
+        else:
+            await self._send_error_and_close(
+                "inference_failed",
+                "Transcription failed",
+                close_code=1011,
+            )
+        return False
+
+    async def _flush_pending_sentence_punctuation(self) -> None:
+        if not self.output.pending_sentence_punctuation:
+            return
+        punctuation = self.output.pending_sentence_punctuation
+        self.output.pending_sentence_punctuation = ""
+        await self._emit_transcription_delta_text(punctuation)
+
+    async def _emit_transcription_delta(
+        self,
+        delta: str,
+        *,
+        defer_trailing_sentence_punctuation: bool = False,
+    ) -> None:
         if not delta:
             return
+        if self.output.pending_sentence_punctuation:
+            punctuation = self.output.pending_sentence_punctuation
+            self.output.pending_sentence_punctuation = ""
+            # A lowercase (or same-script CJK) next delta means the deferred
+            # punctuation was a false sentence end at a slice boundary; drop it.
+            if should_emit_pending_sentence_punctuation(punctuation, delta):
+                await self._emit_transcription_delta_text(punctuation)
+        if defer_trailing_sentence_punctuation:
+            delta, punctuation = split_trailing_sentence_punctuation(delta)
+            self.output.pending_sentence_punctuation = punctuation
+            if not delta:
+                return
+        await self._emit_transcription_delta_text(delta)
+
+    async def _emit_transcription_delta_text(self, delta: str) -> None:
         for word in delta.split(" "):
             if not word:
                 continue
-            prev = self.item.emitted_deltas[-1] if self.item.emitted_deltas else ""
+            prev = self.output.emitted_deltas[-1] if self.output.emitted_deltas else ""
             formatted = f" {word}" if needs_space(prev, word) else word
-            self.item.emitted_deltas.append(formatted)
+            self.output.emitted_deltas.append(formatted)
             await self._send(
                 ConversationItemInputAudioTranscriptionDeltaEvent(
                     event_id=f"event_{random_uuid()}",
                     type="conversation.item.input_audio_transcription.delta",
-                    item_id=self.item.current_item_id,
+                    item_id=self.output.current_item_id,
                     content_index=0,
                     delta=formatted,
                 )
             )
 
     def _start_next_item(self) -> None:
-        self.item.previous_item_id = self.item.current_item_id
-        self.item.current_item_id = f"item_{random_uuid()}"
+        self.output.previous_item_id = self.output.current_item_id
+        self.output.current_item_id = f"item_{random_uuid()}"
         self._reset_inference_state()
 
     def _reset_inference_state(self) -> None:
-        """Missing any of these resets leaks state across items."""
-        self.audio.state = StreamingASRState(**self.adapter.chunked_streaming_config)
-        self.audio.pcm_buffer.clear()  # in-place; reuses the buffer's allocation
-        self.item.emitted_deltas.clear()
-        self.audio.last_inference_offset = 0
+        self.asr_state = self.asr_processor.create_state()
+        self.output.emitted_deltas.clear()
+        self.output.pending_sentence_punctuation = ""
 
     def _build_session_info(self) -> TranscriptionSessionConfig:
         # id / object aren't SDK fields; round-trip via extra='allow' so
@@ -732,9 +684,9 @@ class RealtimeConnection:
         # the wire send doesn't reach the peer.
         try:
             await self._send_error(code, message, error_type=error_type)
-        except (WebSocketDisconnect, RuntimeError) as e:
-            logger.debug("[realtime] send error %s before close failed: %s", code, e)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
         try:
             await self.websocket.close(code=close_code)
-        except (WebSocketDisconnect, RuntimeError) as e:
-            logger.debug("[realtime] close %d after %s failed: %s", close_code, code, e)
+        except (WebSocketDisconnect, RuntimeError):
+            pass

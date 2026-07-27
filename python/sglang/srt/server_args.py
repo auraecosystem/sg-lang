@@ -1359,7 +1359,7 @@ class ServerArgs:
     ] = "model"
     asr_max_buffer_seconds: A[
         int,
-        "Maximum seconds of PCM audio the streaming ASR WebSocket handler will accumulate before closing the session with a buffer_overflow error. Guards against OOM when a client streams audio faster than inference can consume it. Default 60s.",
+        "Maximum total PCM audio seconds accepted per streaming ASR item before closing the session with a buffer_overflow error. This duration cap is independent of resident-buffer compaction. Default 60s.",
         NS("serving"),
     ] = 60
     asr_max_concurrent_sessions: A[

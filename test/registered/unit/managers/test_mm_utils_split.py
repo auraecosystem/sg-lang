@@ -11,13 +11,23 @@ recognize both keys, fall back cleanly when no usable grid is present, and not
 mis-split a degenerate flat grid. No server / GPU / weight loading involved.
 """
 
+from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
-from sglang.srt.managers.mm_utils import get_new_expanded_mm_items
+from sglang.srt.managers.mm_utils import (
+    _get_chunked_embedding_by_item,
+    _get_chunked_embedding_full,
+    get_new_expanded_mm_items,
+)
 from sglang.srt.managers.schedule_batch import Modality, MultimodalDataItem
+from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -139,6 +149,60 @@ class TestGetNewExpandedMMItems(CustomTestCase):
 
         self.assertEqual(len(out), 1)
         self.assertIs(out[0], item)
+
+    def test_cache_geometry_and_mutable_tail_are_reencoded(self):
+        stable = MultimodalDataItem(
+            modality=Modality.AUDIO,
+            hash=1,
+            offsets=[(0, 1)],
+            feature=torch.ones(2, 3),
+        )
+        tail = MultimodalDataItem(
+            modality=Modality.AUDIO,
+            hash=2,
+            offsets=[(2, 2)],
+            feature=torch.ones(1, 3),
+            use_embedding_cache=False,
+        )
+        encoded_item_counts = []
+
+        def encode(items):
+            encoded_item_counts.append(len(items))
+            return torch.cat([item.feature for item in items])
+
+        args = (encode, [stable, tail], [(0, 1), (2, 2)], 0, 3, torch.device("cpu"))
+        cache = MultiModalStaticCache(1024 * 1024)
+        cache.set(stable.hash, EmbeddingResult(embedding=torch.empty(0, 3)))
+        with patch("sglang.srt.managers.mm_utils.embedding_cache", cache):
+            first = _get_chunked_embedding_by_item(*args)
+            second = _get_chunked_embedding_by_item(*args)
+
+        self.assertTrue(torch.equal(first, second))
+        self.assertEqual(encoded_item_counts, [2, 1])
+        self.assertTrue(cache.has(stable.hash))
+
+        bundled = MultimodalDataItem(
+            modality=Modality.AUDIO,
+            hash=3,
+            offsets=[(0, 1), (2, 2)],
+            feature=torch.ones(3, 3),
+        )
+        combined_hash = MultiModalStaticCache.combine_hashes([bundled.hash])
+        cache.set(combined_hash, EmbeddingResult(embedding=torch.zeros(2, 3)))
+        encoded_item_counts.clear()
+        with patch("sglang.srt.managers.mm_utils.embedding_cache", cache):
+            result, _ = _get_chunked_embedding_full(
+                encode,
+                [bundled],
+                bundled.offsets,
+                0,
+                3,
+                torch.arange(3),
+                torch.device("cpu"),
+            )
+
+        self.assertEqual(encoded_item_counts, [1])
+        self.assertTrue(torch.equal(result, bundled.feature))
 
 
 if __name__ == "__main__":
