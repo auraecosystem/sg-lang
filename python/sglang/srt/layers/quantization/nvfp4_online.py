@@ -165,10 +165,7 @@ class ModelOptNvFp4OnlineFusedMoEMethod(ModelOptNvFp4FusedMoEMethod):
             if layer_match is not None
             else layer_prefix
         )
-        if not (
-            self.enable_flashinfer_trtllm_moe
-            or (self.enable_flashinfer_cutedsl_moe and not self._is_cutedsl_v1_deepep)
-        ):
+        if not (self.enable_flashinfer_trtllm_moe or self._is_cutedsl_v2_standard):
             raise ValueError(
                 "--quantization nvfp4_online supports only "
                 "--moe-runner-backend flashinfer_trtllm or "
