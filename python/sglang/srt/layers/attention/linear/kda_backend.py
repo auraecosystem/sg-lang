@@ -84,9 +84,12 @@ class KDAKernelDispatcher:
                 "KDA supports 'triton', 'helion', 'cutedsl', or 'flashinfer'."
             )
 
-        # FlashInfer verifies with recurrent_kda (SM100, chain only). Helion,
-        # Triton, and CuTe DSL use the Triton fused KDA verify, which handles
-        # chain + tree (retrieve_parent_token) and per-step checkpointing.
+        # target_verify (MTP / speculative decode) kernel: each decode backend
+        # verifies with its own kernel. FlashInfer decode uses recurrent_kda (SM100,
+        # chain only); Triton -- and CuTe DSL and Helion, which have no verify of their
+        # own -- use the Triton fused KDA verify, which handles chain + tree
+        # (retrieve_parent_token) and per-step checkpointing and is the reference the
+        # KDA backend correctness tests assert against.
         self.verify_kernel = (
             self.decode_kernel if decode_backend.is_flashinfer() else triton_kernel
         )
