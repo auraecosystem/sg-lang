@@ -50,6 +50,7 @@ from sglang.srt.utils import MultiprocessingSerializer
 
 from .protocol import (
     CacheConfig,
+    capture_module_attrs,
     check_ipc_quant_support,
     cleanup_stale_daemon_files,
     compute_env_stamp,
@@ -122,6 +123,13 @@ class WeightCacheDaemon:
         self.config: Optional[CacheConfig] = None
         # name -> {"handle": base64_str, "shape": list, "dtype": str, "is_param": bool}
         self.state_entries: Dict[str, Dict[str, Any]] = {}
+        # module qualname -> {attr: scalar}, the Python-side layout state that
+        # post-processing stamps and IPC handles cannot carry (see
+        # capture_module_attrs).
+        self.module_attrs: Dict[str, Dict[str, Any]] = {}
+        # MoE runner backend as resolved during this daemon's model load; the
+        # client compares it once its own model is built.
+        self.moe_runner_backend: str = ""
 
     def _init_distributed(self, server_args, model_config):
         """Initialize the distributed backend required for model loading.
@@ -225,6 +233,14 @@ class WeightCacheDaemon:
         )
         get_context().set_server_args(server_args)
 
+        from sglang.srt.layers.moe import get_moe_runner_backend, initialize_moe_config
+        from sglang.srt.layers.quantization.fp4_utils import (
+            initialize_fp4_gemm_config,
+        )
+
+        initialize_fp4_gemm_config(server_args)
+        initialize_moe_config(server_args)
+
         # Initialize distributed backend for model loading
         # (must be done after server_args and model_config are available)
         # Build model config first, then init distributed
@@ -269,15 +285,14 @@ class WeightCacheDaemon:
             **compute_env_stamp(),
         )
 
-        # Refuse to serve quant methods not verified to round-trip through pure
-        # IPC tensor export. Checked before loading so an unsupported model
-        # fails fast instead of after minutes of disk I/O.
+        # Refuse to serve quant methods not verified for IPC sharing. Checked
+        # before loading so an unsupported model fails fast instead of after
+        # minutes of disk I/O.
         check_ipc_quant_support(quant_method, quant_config, where="daemon")
 
         # Initialize distributed backend (requires server_args + model_config)
         self._init_distributed(server_args, model_config)
 
-        # Build load config
         load_config = LoadConfig(
             load_format=self.load_format,
             model_loader_extra_config=self.model_loader_extra_config,
@@ -290,7 +305,9 @@ class WeightCacheDaemon:
         )
         tic = time.perf_counter()
 
-        # Load model using DefaultModelLoader (includes TP sharding + quant post-process)
+        # Load model: the full pipeline, including TP sharding and the quant
+        # methods' process_weights_after_loading. Clients map the result of that
+        # pass, so it always runs here and never on a client.
         loader = get_model_loader(load_config=load_config, model_config=model_config)
         self.model = loader.load_model(
             model_config=model_config,
@@ -307,6 +324,9 @@ class WeightCacheDaemon:
         # memory: clients map these tensors read-only via IPC and would otherwise
         # risk observing half-written weights.
         current_platform.synchronize()
+
+        self.module_attrs = capture_module_attrs(self.model, quant_method)
+        self.moe_runner_backend = get_moe_runner_backend().value
 
         # Export all parameters and buffers as IPC handles
         self._export_state()
@@ -505,6 +525,8 @@ class WeightCacheDaemon:
                     "status": "ok",
                     "config": self.config.to_dict(),
                     "entries": self.state_entries,
+                    "module_attrs": self.module_attrs,
+                    "moe_runner_backend": self.moe_runner_backend,
                     # PID so the client can watch daemon liveness: if this
                     # process dies while clients hold IPC mappings, their
                     # param.data (and any CUDA-graph-captured addresses) dangle.

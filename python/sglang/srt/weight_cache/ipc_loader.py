@@ -26,10 +26,12 @@ from sglang.srt.utils import MultiprocessingSerializer
 
 from .protocol import (
     CacheConfig,
+    apply_module_attrs,
     check_ipc_quant_support,
     compute_env_stamp,
     get_quant_method_name,
     hash_quant_config,
+    ipc_postprocess_reshapes,
     recv_msg,
     send_msg,
 )
@@ -134,12 +136,10 @@ class IpcModelLoader(BaseModelLoader):
             device_config,
             entries,
             quant_config,
+            quant_method=quant_method,
+            module_attrs=cache_data.get("module_attrs") or {},
+            daemon_moe_runner_backend=cache_data.get("moe_runner_backend", ""),
         )
-
-        # Skip _post_load_weights: the daemon already ran
-        # process_weights_after_loading on the weights before exporting
-        # IPC handles. Running it again would double-process (e.g.,
-        # re-quantize already-quantized weights), corrupting tensor data.
 
         # Rebuild stale tensor views. Some modules store tensor views as
         # plain attributes (not parameters/buffers) during __init__. When
@@ -290,6 +290,9 @@ class IpcModelLoader(BaseModelLoader):
         device_config,
         entries,
         quant_config,
+        quant_method: str = "",
+        module_attrs: Optional[dict] = None,
+        daemon_moe_runner_backend: str = "",
     ) -> nn.Module:
         """Zero-copy load: map IPC tensors directly as param.data.
 
@@ -297,6 +300,7 @@ class IpcModelLoader(BaseModelLoader):
         then each parameter's data is replaced with the IPC-mapped GPU tensor.
         The engine and daemon share the same physical GPU memory via CUDA IPC.
         """
+        from sglang.srt.layers.moe import get_moe_runner_backend
         from sglang.srt.model_loader.utils import set_default_torch_dtype
 
         # Initialize model on meta device to avoid any GPU/CPU memory allocation.
@@ -331,7 +335,10 @@ class IpcModelLoader(BaseModelLoader):
         imported_count = 0
         mismatched = []
         new_params_count = 0
+        reshaped_count = 0
         map_tic = time.perf_counter()
+
+        postprocess_reshapes = ipc_postprocess_reshapes(quant_method)
 
         # Iterate over ALL daemon entries (not just model params/buffers).
         # This ensures post-quantization parameters (weight_scale, etc.)
@@ -350,16 +357,18 @@ class IpcModelLoader(BaseModelLoader):
                     imported_tensor.shape != ref_param.shape
                     or imported_tensor.dtype != ref_param.dtype
                 ):
-                    mismatched.append(
-                        f"  {name}: IPC={imported_tensor.shape}/{imported_tensor.dtype} "
-                        f"vs model={ref_param.shape}/{ref_param.dtype}"
-                    )
-                    del imported_tensor
-                    continue
+                    if not postprocess_reshapes:
+                        mismatched.append(
+                            f"  {name}: IPC={imported_tensor.shape}/{imported_tensor.dtype} "
+                            f"vs model={ref_param.shape}/{ref_param.dtype}"
+                        )
+                        del imported_tensor
+                        continue
+                    reshaped_count += 1
 
             # Replace or register the tensor in the model
             self._set_module_tensor(model, name, imported_tensor, is_param=is_param)
-            imported_refs.append(imported_tensor)
+            imported_refs.append((name, imported_tensor))
             imported_count += 1
 
             if name not in existing_names:
@@ -375,6 +384,29 @@ class IpcModelLoader(BaseModelLoader):
                 f"incomplete or the daemon/client configs drifted (a bug to fix), "
                 f"not merely uninitialized weights:\n" + "\n".join(mismatched)
             )
+
+        client_moe_runner_backend = get_moe_runner_backend().value
+        if (
+            daemon_moe_runner_backend
+            and client_moe_runner_backend
+            and client_moe_runner_backend != daemon_moe_runner_backend
+        ):
+            raise RuntimeError(
+                f"[IpcModelLoader] MoE runner backend mismatch: the daemon's "
+                f"weights were post-processed for "
+                f"'{daemon_moe_runner_backend}' but this engine resolved "
+                f"'{client_moe_runner_backend}'. The expert weight layout is "
+                f"backend-specific, so serving these weights would produce "
+                f"wrong output. Launch both with the same --moe-runner-backend."
+            )
+
+        if module_attrs:
+            changed = apply_module_attrs(model, module_attrs)
+            logger.info(
+                f"[IpcModelLoader] Applied daemon module attributes "
+                f"({changed} changed across {len(module_attrs)} modules)"
+            )
+        self._rebind_quant_state_after_import(model)
 
         # After mapping every daemon entry, any tensor still on the meta device
         # is one the daemon did NOT provide. Filling it with torch.empty() would
@@ -412,10 +444,15 @@ class IpcModelLoader(BaseModelLoader):
             )
 
         map_elapsed = time.perf_counter() - map_tic
+        if reshaped_count:
+            logger.info(
+                f"[IpcModelLoader] Rebound {reshaped_count} tensor(s) to the "
+                f"daemon's post-processed shape (expected for {quant_method})"
+            )
 
         # Stash IPC refs on the model to prevent GC (which would unmap the memory)
         if imported_refs:
-            model._ipc_imported_tensors = imported_refs
+            model._ipc_imported_tensors = [tensor for _, tensor in imported_refs]
 
         logger.info(
             f"[IpcModelLoader] Zero-copy: mapped {imported_count} tensors "
@@ -423,6 +460,54 @@ class IpcModelLoader(BaseModelLoader):
         )
 
         return model
+
+    @staticmethod
+    def _rebind_quant_state_after_import(model) -> None:
+        """Re-establish quant state that depends on tensor identity.
+
+        Post-processing also wires up Python objects holding references to the
+        tensors it produced -- NVFP4 MoE hands its input global scale to the
+        token dispatcher. Those are the daemon's objects, so the client redoes
+        just that wiring against its own IPC-mapped tensors.
+
+        Kept here rather than as a hook on the quant method so the weight cache
+        stays self-contained. The cost is that the expression below duplicates
+        the dispatcher call at the end of
+        ModelOptNvFp4FusedMoEMethod.process_weights_after_loading; if that call
+        changes, this must change with it, and only end-to-end output parity
+        would notice.
+        """
+        from sglang.srt.layers.moe.utils import (
+            should_use_flashinfer_cutlass_moe_fp4_allgather,
+        )
+        from sglang.srt.layers.quantization.modelopt_quant import (
+            MOE_NVFP4_DISPATCH,
+            ModelOptNvFp4FusedMoEMethod,
+        )
+
+        # Map each quant method to a function that rebinds the quant state.
+        quant_rebinds = {
+            ModelOptNvFp4FusedMoEMethod: lambda mod: mod.dispatcher.set_quant_config(
+                {
+                    "input_global_scale": (
+                        mod.w13_input_scale_quant
+                        if MOE_NVFP4_DISPATCH
+                        or should_use_flashinfer_cutlass_moe_fp4_allgather()
+                        else None
+                    )
+                }
+            )
+        }
+
+        rebound = 0
+        for _, module in model.named_modules():
+            quant_method = getattr(module, "quant_method", None)
+            if not quant_method or quant_method not in quant_rebinds:
+                continue
+            quant_rebinds[quant_method](module)
+            rebound += 1
+        if rebound:
+            logger.info(f"[IpcModelLoader] Rebound quant state on {rebound} module(s)")
 
     def _fetch_from_cache(self, model_config) -> Optional[dict]:
         """Connect to daemon, validate config, fetch IPC handles.

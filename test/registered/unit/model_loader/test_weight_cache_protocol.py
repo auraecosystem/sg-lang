@@ -23,7 +23,6 @@ import struct
 import unittest
 
 from sglang.srt.weight_cache.protocol import (
-    IPC_QUANT_ALLOWLIST,
     CacheConfig,
     UnsupportedQuantForIPCError,
     check_ipc_quant_support,
@@ -34,6 +33,7 @@ from sglang.srt.weight_cache.protocol import (
     get_ready_path,
     get_socket_path,
     hash_quant_config,
+    ipc_postprocess_reshapes,
     is_ipc_quant_supported,
     recv_msg,
     send_msg,
@@ -60,6 +60,7 @@ def _make_cache_config(**overrides) -> CacheConfig:
         revision="",
         device_capability="8.0",
         torch_version="2.5.1",
+        fp4_gemm_backend="",
     )
     base.update(overrides)
     return CacheConfig(**base)
@@ -126,6 +127,9 @@ class TestCacheConfig(CustomTestCase):
             ("revision", "v2"),
             ("device_capability", "9.0"),
             ("torch_version", "2.4.0"),
+            # Differing FP4 backends change the exported param set, so this
+            # must be a clean mismatch rather than a silent wrong-layout load.
+            ("fp4_gemm_backend", "flashinfer_trtllm"),
         ):
             self.assertFalse(
                 base.matches(_make_cache_config(**{field: value})),
@@ -224,9 +228,41 @@ class TestIpcQuantAllowlist(CustomTestCase):
         self.assertFalse(is_ipc_quant_supported("fp8", {}))
         self.assertFalse(is_ipc_quant_supported("fp8", None))
 
+    def test_nvfp4_supported(self):
+        # Accepted in both config layouts: quant_algo at the top level
+        # (config.json's quantization_config) and nested under "quantization"
+        # (hf_quant_config.json). ModelOptFp4Config reads both, so both must
+        # resolve here or a valid checkpoint is refused the zero-copy path.
+        self.assertTrue(is_ipc_quant_supported("modelopt_fp4", {"quant_algo": "NVFP4"}))
+        self.assertTrue(
+            is_ipc_quant_supported(
+                "modelopt_fp4", {"quantization": {"quant_algo": "NVFP4"}}
+            )
+        )
+
+    def test_non_nvfp4_modelopt_variants_rejected(self):
+        # "modelopt_fp4" is a method name, not a format: ModelOptFp4Config also
+        # accepts FP8 (not the packed NVFP4 layout the daemon exports) and
+        # NVFP4_AWQ (pre-quant scales, own post-processing). Neither was
+        # verified over IPC, so the method name alone must not admit them.
+        self.assertFalse(is_ipc_quant_supported("modelopt_fp4", {"quant_algo": "FP8"}))
+        self.assertFalse(
+            is_ipc_quant_supported("modelopt_fp4", {"quant_algo": "NVFP4_AWQ"})
+        )
+        self.assertFalse(
+            is_ipc_quant_supported(
+                "modelopt_fp4", {"quantization": {"quant_algo": "NVFP4_AWQ"}}
+            )
+        )
+        # No quantization_config at all: nothing states the checkpoint is NVFP4.
+        self.assertFalse(is_ipc_quant_supported("modelopt_fp4", None))
+
     def test_unknown_method_rejected(self):
         self.assertFalse(is_ipc_quant_supported("gptq_marlin", None))
         self.assertFalse(is_ipc_quant_supported("awq", None))
+        # Quantize-on-load NVFP4 reports a different method name and must NOT be
+        # picked up by the modelopt_fp4 (serialized) allowlist entry.
+        self.assertFalse(is_ipc_quant_supported("nvfp4_online", None))
 
     def test_check_raises_on_unsupported(self):
         with self.assertRaises(UnsupportedQuantForIPCError):
@@ -242,9 +278,10 @@ class TestIpcQuantAllowlist(CustomTestCase):
             "fp8", {"weight_block_size": [128, 128]}, where="daemon"
         )
 
-    def test_allowlist_registry_shape(self):
-        # Guard against accidentally widening the allowlist without review.
-        self.assertEqual(set(IPC_QUANT_ALLOWLIST), {"", "fp8"})
+    def test_only_reshaping_methods_relax_the_shape_check(self):
+        self.assertTrue(ipc_postprocess_reshapes("modelopt_fp4"))
+        self.assertFalse(ipc_postprocess_reshapes("fp8"))
+        self.assertFalse(ipc_postprocess_reshapes(""))
 
 
 class TestCleanupStaleDaemonFiles(CustomTestCase):
