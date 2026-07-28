@@ -24,7 +24,10 @@ from sglang.srt.entrypoints.openai.protocol import (
     MessageProcessingResult,
 )
 from sglang.srt.entrypoints.openai.serving_chat import (
+    TOOL_ERROR_PREFIX,
     OpenAIServingChat,
+    fold_tool_error_into_content,
+    normalize_assistant_tool_call_arguments,
     normalize_tool_content,
 )
 from sglang.srt.managers.io_struct import GenerateReqInput
@@ -714,6 +717,50 @@ class ServingChatTestCase(unittest.TestCase):
                 )
 
                 self.chat._process_messages(req, is_multimodal=False)
+
+    def test_tool_error_marker_reaches_custom_encoders(self):
+        """The dsv4/dsv32 encoders bypass the Jinja branch entirely.
+
+        Folding ``is_error`` only there let those encoders render a failed
+        tool call as an ordinary ``<result>...</result>``.
+        """
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+
+        for chat_encoding_spec in ("dsv4", "dsv32"):
+            with self.subTest(chat_encoding_spec=chat_encoding_spec):
+                self.chat.chat_encoding_spec = chat_encoding_spec
+                req = ChatCompletionRequest(
+                    model="x",
+                    messages=[
+                        {"role": "user", "content": "Where is it raining?"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "get_weather",
+                                        "arguments": '{"city": "Beijing"}',
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "role": "tool",
+                            "tool_call_id": "call_1",
+                            "content": "boom",
+                            "is_error": True,
+                        },
+                    ],
+                )
+
+                self.chat._process_messages(req, is_multimodal=False)
+
+                encoded = self.tm.tokenizer.encode.call_args.args[0]
+                self.assertIn(TOOL_ERROR_PREFIX.strip(), encoded)
 
     def test_stop_str_isolation_between_requests(self):
         """Test that stop strings from one request don't affect subsequent requests.
@@ -2418,6 +2465,44 @@ class TestNormalizeToolContent(unittest.TestCase):
         self.assertEqual(result, "plain rich")
 
 
+class TestFoldToolErrorIntoContent(unittest.TestCase):
+    """Unit tests for fold_tool_error_into_content()."""
+
+    def test_marks_string_content(self):
+        """Every encoder renders tool content verbatim, so without an inline
+        marker the model reads a failed call as a normal result."""
+        message = {"role": "tool", "content": "boom", "is_error": True}
+        fold_tool_error_into_content(message)
+        self.assertEqual(message["content"], TOOL_ERROR_PREFIX + "boom")
+
+    def test_marks_list_content_as_extra_part(self):
+        """An image-bearing tool_result stays a list, so marking only the
+        string path would silently drop the failure marker."""
+        parts = [{"type": "image_url", "image_url": {"url": "x"}}]
+        message = {"role": "tool", "content": list(parts), "is_error": True}
+        fold_tool_error_into_content(message)
+        self.assertEqual(message["content"][0]["text"], TOOL_ERROR_PREFIX.strip())
+        self.assertEqual(message["content"][1:], parts)
+
+    def test_is_error_is_always_dropped(self):
+        """It is an SGLang extension; leaking it would reach chat templates."""
+        for is_error in (True, False):
+            with self.subTest(is_error=is_error):
+                message = {"role": "tool", "content": "x", "is_error": is_error}
+                fold_tool_error_into_content(message)
+                self.assertNotIn("is_error", message)
+
+    def test_successful_result_is_untouched(self):
+        message = {"role": "tool", "content": "fine", "is_error": False}
+        fold_tool_error_into_content(message)
+        self.assertEqual(message["content"], "fine")
+
+    def test_non_tool_role_is_untouched(self):
+        message = {"role": "user", "content": "hi", "is_error": True}
+        fold_tool_error_into_content(message)
+        self.assertEqual(message["content"], "hi")
+
+
 class InklingReasoningEffortTest(unittest.TestCase):
     """Inkling reasoning-effort mapping and validation."""
 
@@ -2487,6 +2572,55 @@ class InklingReasoningEffortTest(unittest.TestCase):
             thinking_mode=None,
         )
         self.assertEqual(prompt_ids[-1], INKLING_SPECIAL_TOKEN_IDS["<|end_message|>"])
+
+    def test_tool_error_marker_reaches_inkling_renderer(self):
+        """Inkling returns through _encode_messages and never reaches the Jinja
+        branch, so a fold placed there would leave its tool turns unmarked."""
+
+        class Tokenizer:
+            def encode(self, text, add_special_tokens=False):
+                return list(text.encode())
+
+        serving = object.__new__(OpenAIServingChat)
+        serving.chat_encoding_spec = "inkling"
+        serving.tokenizer_manager = Mock(tokenizer=Tokenizer())
+        request = ChatCompletionRequest(
+            model="test-model",
+            messages=[
+                {"role": "user", "content": "go"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "arguments": '{"city": "Beijing"}',
+                            },
+                        }
+                    ],
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_1",
+                    "content": "boom",
+                    "is_error": True,
+                },
+            ],
+            reasoning_effort=0.5,
+        )
+
+        messages = [message.model_dump() for message in request.messages]
+        for message in messages:
+            normalize_assistant_tool_call_arguments(message)
+            fold_tool_error_into_content(message)
+
+        prompt_ids = serving._encode_messages(messages, request, thinking_mode=None)
+
+        rendered = bytes(b for b in prompt_ids if b < 256).decode(errors="ignore")
+        self.assertIn(TOOL_ERROR_PREFIX.strip(), rendered)
 
     def test_continue_final_message_resumes_open_model_text_block(self):
         """Bug regression: continue_final_message was silently ignored on the
