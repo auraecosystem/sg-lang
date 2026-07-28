@@ -869,6 +869,20 @@ class GemmaRMSNorm(MultiPlatformOp):
         )
 
 
+# `gemma_rmsnorm` is only imported on the CUDA/XPU path, and only supports the
+# half-precision dtypes. Anything else keeps the reference implementation.
+_GEMMA3_FUSED_DTYPES = (torch.bfloat16, torch.float16)
+
+
+def _gemma3_rmsnorm_fused_available(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    return (
+        (_is_cuda or _is_xpu)
+        and x.dtype in _GEMMA3_FUSED_DTYPES
+        and x.dim() >= 2
+        and x.shape[-1] == weight.numel()
+    )
+
+
 class Gemma3RMSNorm(MultiPlatformOp):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__()
@@ -891,8 +905,39 @@ class Gemma3RMSNorm(MultiPlatformOp):
             return torch.ops.sgl_kernel.gemma3_rmsnorm_cpu(x, self.weight, self.eps)
         return self.forward_native(x)
 
+    def _fused_weight(self, dtype: torch.dtype) -> torch.Tensor:
+        """Weight in the activation dtype, materialised once.
+
+        `self.weight` is created as fp32 by `nn.Parameter(torch.zeros(dim))`,
+        while activations are typically bf16/fp16. The fused kernel requires
+        both to share a dtype, so the cast is cached rather than repeated on
+        every call. Keyed on the dtype so a module that is later re-cast is not
+        served a stale buffer.
+        """
+        cached = getattr(self, "_fused_weight_cache", None)
+        if cached is not None and cached.dtype == dtype:
+            return cached
+        w = self.weight.data
+        w = (w.to(dtype) if w.dtype != dtype else w).contiguous()
+        self._fused_weight_cache = w
+        return w
+
     def forward_cuda(self, x):
-        return self.forward_native(x)
+        # `gemma_rmsnorm` implements exactly this class's semantics,
+        # out = (x / RMS(x)) * (1 + weight), and is what `GemmaRMSNorm` above
+        # already uses for gemma/gemma2. Running `forward_native` here instead
+        # decomposes one kernel into pow/mean/add/rsqrt/mul plus the fp32
+        # casts, which is ~6 kernels and ~7 round trips to HBM per norm.
+        if not _gemma3_rmsnorm_fused_available(x, self.weight):
+            return self.forward_native(x)
+
+        # The kernel takes [tokens, hidden]. RMSNorm reduces over the last
+        # dimension only, so a higher-rank input (q_norm/k_norm receive
+        # [tokens, heads, head_dim]) can be flattened and restored exactly.
+        if x.dim() == 2:
+            return gemma_rmsnorm(x.contiguous(), self._fused_weight(x.dtype), self.eps)
+        flat = x.reshape(-1, x.shape[-1]).contiguous()
+        return gemma_rmsnorm(flat, self._fused_weight(x.dtype), self.eps).view_as(x)
 
     def forward_npu(self, x):
         output, _ = torch_npu.npu_gemma_rms_norm(x, self.weight, self.eps)
