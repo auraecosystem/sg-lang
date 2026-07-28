@@ -481,6 +481,7 @@ mod tests {
                 }),
                 cache_aware: None,
                 sticky: None,
+                fused_score: None,
             },
             discovery: DiscoveryBackend::StaticUrls(StaticUrlsDiscoveryConfig {
                 urls: vec!["http://test:30000".into()],

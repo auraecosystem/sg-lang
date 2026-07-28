@@ -70,7 +70,8 @@ impl Default for ActiveLoadConfig {
 /// policy factory.
 ///
 /// Accepted on the CLI (`--policy`) as `round_robin` / `random` /
-/// `power_of_two` / `load_based` / `cache_aware_zmq` / `sticky`.
+/// `power_of_two` / `load_based` / `cache_aware_zmq` / `sticky` /
+/// `fused_score`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum PolicyKind {
     #[default]
@@ -95,6 +96,19 @@ pub enum PolicyKind {
     /// `ModelConfig::sticky`.
     #[value(name = "sticky")]
     Sticky,
+    /// Pluggable Filter→Score→Select policy composing weighted scorers into a
+    /// fused cache×load decision. Default scorers: `PrefixCacheScorer`
+    /// (primary) + `LoadScorer` (lighter corrective), selected by argmax.
+    ///
+    /// Like `cache_aware_zmq` it reads the KV-event tree + tokenizer + block
+    /// size and hashes the **same** tokens — the ids computed once at ingress —
+    /// so both policies query the tree identically. A tokenizer must be loaded
+    /// for the cache term to fire; it degrades to load-only otherwise.
+    ///
+    /// Weights, the load reference and the selector are tunable via the
+    /// `--fused-*` flags; see [`FusedScoreConfig`].
+    #[value(name = "fused_score")]
+    FusedScore,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +169,12 @@ pub struct ModelConfig {
     /// The chat handler reads `sticky.header_name` to populate
     /// [`crate::policies::SelectionContext::routing_key`].
     pub sticky: Option<StickyConfig>,
+    /// Tuning for the pluggable `fused_score` policy. `Some` exactly when
+    /// `policy = "fused_score"`, built and validated by
+    /// [`crate::config::cli::Cli::into_config`], which also rejects a
+    /// `--fused-*` flag under any other policy. `None` falls back to
+    /// [`FusedScoreConfig::default`] at policy construction time.
+    pub fused_score: Option<FusedScoreConfig>,
 }
 
 /// Per-model cache-aware-ZMQ tuning.
@@ -238,6 +258,78 @@ impl Default for StickyConfig {
             fallback_policy: PolicyKind::RoundRobin,
             idle_secs: default_sticky_idle_secs(),
             eviction_interval_secs: default_sticky_eviction_interval_secs(),
+        }
+    }
+}
+
+/// Selector form for the `fused_score` policy, as accepted on the CLI
+/// (`--fused-selector`). Paired with `--fused-softmax-temperature`, which
+/// [`crate::config::cli::Cli::into_config`] folds into the temperature-carrying
+/// [`FusedSelectorConfig`] variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum FusedSelectorKind {
+    /// Highest aggregate score wins.
+    #[default]
+    #[value(name = "argmax")]
+    Argmax,
+    /// Sample proportional to `exp(score / temperature)`.
+    #[value(name = "softmax")]
+    Softmax,
+}
+
+/// Resolved selector for the `fused_score` policy.
+///
+/// A temperature is only meaningful under softmax, so it lives *inside* the
+/// softmax variant rather than beside the selector choice: that makes "softmax
+/// with no temperature" and "argmax with a temperature" unrepresentable rather
+/// than merely rejected.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FusedSelectorConfig {
+    Argmax,
+    /// `temperature` is validated finite and > 0 at config-build time.
+    Softmax {
+        temperature: f32,
+    },
+}
+
+/// Per-model tuning for the pluggable `fused_score` policy.
+///
+/// Every field maps 1:1 onto a `--fused-*` flag. There is deliberately **no
+/// default temperature**: see [`FusedSelectorConfig`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusedScoreConfig {
+    /// Weight on the continuous prefix-cache depth term
+    /// (`matched_blocks / total_blocks`, already in `[0,1]`). Default 1.0:
+    /// cache locality is the primary term, load the corrective one.
+    pub cache_weight: f32,
+    /// Weight on the inverted-load term. Default 0.7.
+    pub load_weight: f32,
+    /// In-flight request count at which a worker's load term reaches 0.
+    /// Defaults to the scorer's own
+    /// [`DEFAULT_REFERENCE_LOAD`](crate::policies::scoring::load_scorer::DEFAULT_REFERENCE_LOAD).
+    pub load_reference: usize,
+    /// Argmax (default) or temperature-controlled softmax sampling.
+    pub selector: FusedSelectorConfig,
+}
+
+pub fn default_fused_cache_weight() -> f32 {
+    1.0
+}
+pub fn default_fused_load_weight() -> f32 {
+    0.7
+}
+pub fn default_fused_load_reference() -> usize {
+    // The scorer owns this number, so config does not carry a copy that drifts.
+    crate::policies::scoring::load_scorer::DEFAULT_REFERENCE_LOAD
+}
+
+impl Default for FusedScoreConfig {
+    fn default() -> Self {
+        Self {
+            cache_weight: default_fused_cache_weight(),
+            load_weight: default_fused_load_weight(),
+            load_reference: default_fused_load_reference(),
+            selector: FusedSelectorConfig::Argmax,
         }
     }
 }
