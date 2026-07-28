@@ -80,6 +80,7 @@ def _allocate_decode_buffers(
     ne_token_table: Optional[torch.Tensor] = None,
     hc_hidden_size: Optional[int] = None,
     pp_proxy_topk_size: Optional[int] = None,
+    allocate_logits_buffer: bool = True,
 ) -> SimpleNamespace:
     """Allocate the FB-shared decode buffers."""
     with torch.device(device):
@@ -95,9 +96,15 @@ def _allocate_decode_buffers(
             (max_bs * seq_len_fill_value + max_num_token) * num_tokens_per_req,
             dtype=torch.bool,
         )
-        next_token_logits_buffer = torch.zeros(
-            (max_num_token, vocab_size),
-            dtype=torch.float,
+        # (max_num_token, vocab) fp32 is large (>10GB at 16k tokens); callers
+        # whose dummy runs never touch logits (skip_logits autotune) opt out.
+        next_token_logits_buffer = (
+            torch.zeros(
+                (max_num_token, vocab_size),
+                dtype=torch.float,
+            )
+            if allocate_logits_buffer
+            else None
         )
         mamba_track_indices = (
             torch.zeros((max_bs,), dtype=torch.int64) if enable_mamba_track else None
@@ -226,6 +233,7 @@ class BaseRunner(ABC):
                 buffers is not None
             ), "_autotune_buffers() must return a reusable buffer set for autotune"
             self._flashinfer_autotune(buffers=buffers, batch_size=batch_size)
+            self._maybe_flashinfer_autotune_extend(decode_num_tokens=batch_size)
 
         if (
             envs.SGLANG_PP_PARALLEL_DEEPGEMM_WARMUP.get()
@@ -294,7 +302,66 @@ class BaseRunner(ABC):
 
         run_flashinfer_autotune_forward(self.model_runner, forward_fn, skip_logits=True)
 
-    def _alloc_dummy_decode_buffers(self, max_bs: int, *, num_tokens_per_req: int = 1):
+    def _maybe_flashinfer_autotune_extend(self, *, decode_num_tokens: int) -> None:
+        """Also autotune one EXTEND-shaped dummy forward.
+
+        The decode-shaped autotune above only covers token counts up to the
+        decode batch size, so larger prefill/extend batches fall outside the
+        tuned buckets and run flashinfer's default heuristic — which can be
+        far slower than the tuned tactic (e.g. trtllm-gen fp4 MoE is ~30%
+        slower untuned at >=8k tokens on sm100). One extra forward at the
+        largest per-rank extend token count tunes all buckets up to it.
+        """
+        mr = self.model_runner
+        # max_prefill_tokens is the scheduler's budget for total extend tokens
+        # per forward batch, i.e. the largest shape the kernels see; tuning
+        # there covers every smaller bucket. (chunked_prefill_size would
+        # under-cover: it caps per-request chunks, and multiple chunks batch
+        # together up to max_prefill_tokens.)
+        # Clamp: some deployments set max_prefill_tokens very high (e.g. 262144
+        # for long-context PPL eval), where the dummy buffers and repeated
+        # tuning forwards would risk startup OOM/timeouts; >16k extends fall
+        # back to the heuristic exactly as before this pass.
+        num_tokens = min(mr.server_args.max_prefill_tokens or 0, 16384)
+        if require_mlp_tp_gather(mr.server_args):
+            # dp-attention splits an extend batch across dp ranks; tune the
+            # per-rank share so the dummy's gathered buffers stay at serving
+            # scale.
+            num_tokens //= mr.server_args.dp_size
+        if num_tokens <= (decode_num_tokens or 0):
+            return  # decode-shaped autotune already covered these buckets
+        if not mr.is_generation or mr.spec_algorithm.is_speculative():
+            # _dummy_run forces TARGET_VERIFY shapes for speculative runners;
+            # extend-bucket autotune for spec configs is a follow-up.
+            return
+
+        buffers = self._alloc_dummy_decode_buffers(
+            num_tokens, allocate_logits_buffer=False
+        )
+        canary_run_ctx = (
+            c.with_active_single_forward_manager(0)
+            if (c := mr.canary_manager) is not None
+            else empty_context()
+        )
+
+        def forward_fn():
+            self._dummy_run(
+                batch_size=num_tokens,
+                buffers=buffers,
+                run_ctx=canary_run_ctx,
+                forward_mode_override=ForwardMode.EXTEND,
+            )
+
+        log_info_on_rank0(
+            logger, f"FlashInfer autotune: extra EXTEND pass at {num_tokens} tokens."
+        )
+        run_flashinfer_autotune_forward(self.model_runner, forward_fn, skip_logits=True)
+        del buffers
+        torch.cuda.empty_cache()
+
+    def _alloc_dummy_decode_buffers(
+        self, max_bs: int, *, num_tokens_per_req: int = 1, allocate_logits_buffer: bool = True
+    ):
         """Allocate one static decode-buffer set for a dummy forward, sized to
         (max_bs, max_bs * num_tokens_per_req).
 
@@ -333,6 +400,7 @@ class BaseRunner(ABC):
             ),
             hc_hidden_size=getattr(mr.model_config, "hc_hidden_size", None),
             pp_proxy_topk_size=mr.get_pp_proxy_topk_size(),
+            allocate_logits_buffer=allocate_logits_buffer,
         )
 
     def _dummy_run(
