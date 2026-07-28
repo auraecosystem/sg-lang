@@ -12,8 +12,9 @@ use std::num::NonZeroU32;
 use crate::config::{
     default_cb_cool_down, default_proxy_request_timeout_secs, default_stale_request_timeout_secs,
     resolve_mode, ActiveLoadConfig, CacheAwareConfig, CircuitBreakerConfig, Config,
-    DiscoveryBackend, K8sDiscoveryConfig, LogFormat, ModelConfig, ObservabilityConfig, PolicyKind,
-    ProxyConfig, ServerConfig, StaticUrlsDiscoveryConfig, StickyConfig,
+    DiscoveryBackend, FusedScoreConfig, FusedSelectorConfig, FusedSelectorKind, K8sDiscoveryConfig,
+    LogFormat, ModelConfig, ObservabilityConfig, PolicyKind, ProxyConfig, ServerConfig,
+    StaticUrlsDiscoveryConfig, StickyConfig,
 };
 
 /// `sgl-router` — slim KV-aware OpenAI-compatible router for SGLang workers.
@@ -89,6 +90,29 @@ pub struct Cli {
     /// Defaults to 60.
     #[arg(long)]
     pub sticky_eviction_interval_secs: Option<u64>,
+
+    // ---- fused_score policy (only used by `--policy fused_score`) ----
+    /// Weight on the prefix-cache depth term. Defaults to 1.0.
+    #[arg(long)]
+    pub fused_cache_weight: Option<f32>,
+    /// Weight on the inverted-load term. Defaults to 0.7.
+    #[arg(long)]
+    pub fused_load_weight: Option<f32>,
+    /// In-flight request count at which a worker's load term reaches 0, i.e.
+    /// where the load signal saturates and the pick falls through to the cache
+    /// term. Defaults to 32. Matching it to the engines'
+    /// `--max-running-requests` is intuitive but not a recommendation: sweep it
+    /// if the default is wrong for your fleet.
+    #[arg(long)]
+    pub fused_load_reference: Option<usize>,
+    /// Selection rule over the aggregate scores: `argmax` (default) or
+    /// `softmax`. `softmax` requires `--fused-softmax-temperature`.
+    #[arg(long, value_enum)]
+    pub fused_selector: Option<FusedSelectorKind>,
+    /// Softmax sampling temperature. Required by, and only accepted with,
+    /// `--fused-selector softmax` — there is no defensible default.
+    #[arg(long)]
+    pub fused_softmax_temperature: Option<f32>,
 
     // ---- discovery: static ----
     /// Static worker URLs (space-separated or repeated). Mutually
@@ -226,6 +250,98 @@ impl Cli {
             None
         };
 
+        // Same shape as the cache-aware and sticky guards above: a knob that
+        // only one policy reads is rejected when that policy is not selected,
+        // rather than silently ignored.
+        let tuned_fused = self.fused_cache_weight.is_some()
+            || self.fused_load_weight.is_some()
+            || self.fused_load_reference.is_some()
+            || self.fused_selector.is_some()
+            || self.fused_softmax_temperature.is_some();
+        if tuned_fused && self.policy != PolicyKind::FusedScore {
+            return Err(anyhow!(
+                "--fused-cache-weight / --fused-load-weight / --fused-load-reference / \
+                 --fused-selector / --fused-softmax-temperature require \
+                 --policy fused_score"
+            ));
+        }
+
+        // Build (and validate) the fused config exactly when the fused policy
+        // is selected, so `Some` <=> `policy == fused_score` and the factory
+        // never has to ask which knobs are meaningful.
+        let fused_score = if self.policy == PolicyKind::FusedScore {
+            let d = FusedScoreConfig::default();
+            let cache_weight = self.fused_cache_weight.unwrap_or(d.cache_weight);
+            let load_weight = self.fused_load_weight.unwrap_or(d.load_weight);
+            // A negative weight inverts the term it multiplies and a NaN weight
+            // poisons the aggregate so no worker ever wins on score. Both fail
+            // silently at runtime, so reject them at startup.
+            for (flag, w) in [
+                ("--fused-cache-weight", cache_weight),
+                ("--fused-load-weight", load_weight),
+            ] {
+                if !w.is_finite() || w < 0.0 {
+                    return Err(anyhow!(
+                        "{flag} must be finite and >= 0 (got {w}); a negative weight would \
+                         invert the term it multiplies"
+                    ));
+                }
+            }
+            // All-zero weights score every worker at 0, i.e. random routing
+            // dressed up as a scoring policy.
+            if cache_weight == 0.0 && load_weight == 0.0 {
+                return Err(anyhow!(
+                    "--fused-cache-weight and --fused-load-weight cannot both be 0 \
+                     (every worker would score identically, which is random routing)"
+                ));
+            }
+            let load_reference = self.fused_load_reference.unwrap_or(d.load_reference);
+            // 0 would divide by zero in the load term; it is also meaningless
+            // ("a worker is fully loaded at 0 in-flight requests").
+            if load_reference == 0 {
+                return Err(anyhow!(
+                    "--fused-load-reference must be greater than 0 (it is the in-flight \
+                     request count at which a worker scores 0 on load)"
+                ));
+            }
+            let selector = match (self.fused_selector, self.fused_softmax_temperature) {
+                (Some(FusedSelectorKind::Softmax), Some(temperature)) => {
+                    if !temperature.is_finite() || temperature <= 0.0 {
+                        return Err(anyhow!(
+                            "--fused-softmax-temperature must be finite and > 0 (got \
+                             {temperature}); at or below 0 the sampler degenerates to argmax, \
+                             which is --fused-selector argmax"
+                        ));
+                    }
+                    FusedSelectorConfig::Softmax { temperature }
+                }
+                // No default temperature: the useful value depends on the score
+                // scale, which the weights set, and on how much cache locality
+                // the operator will trade for spread.
+                (Some(FusedSelectorKind::Softmax), None) => {
+                    return Err(anyhow!(
+                        "--fused-selector softmax requires --fused-softmax-temperature \
+                         (there is no default: the useful temperature depends on the \
+                         weights you chose)"
+                    ))
+                }
+                (Some(FusedSelectorKind::Argmax) | None, Some(_)) => {
+                    return Err(anyhow!(
+                        "--fused-softmax-temperature requires --fused-selector softmax"
+                    ))
+                }
+                (Some(FusedSelectorKind::Argmax) | None, None) => FusedSelectorConfig::Argmax,
+            };
+            Some(FusedScoreConfig {
+                cache_weight,
+                load_weight,
+                load_reference,
+                selector,
+            })
+        } else {
+            None
+        };
+
         let circuit_breaker = self.cb_threshold.map(|threshold| CircuitBreakerConfig {
             threshold,
             cool_down_secs: self.cb_cool_down_secs.unwrap_or_else(default_cb_cool_down),
@@ -267,6 +383,7 @@ impl Cli {
                 circuit_breaker,
                 cache_aware,
                 sticky,
+                fused_score,
             },
             discovery,
             proxy: ProxyConfig {
@@ -958,5 +1075,219 @@ mod tests {
             err.contains("--sticky-idle-secs must be greater than 0"),
             "got: {err}"
         );
+    }
+
+    // ---- fused_score policy config -------------------------------------
+    //
+    // A mistyped weight has to fail before the router serves a request, not
+    // silently route by a term nobody meant. Every case below asserts the exact
+    // operator-facing text, because "it errored" is satisfied by any error.
+
+    /// Build argv for a fused_score router with `extra` appended.
+    fn fused(extra: &[&str]) -> Vec<String> {
+        let base = ["--worker-urls", "http://x:30000", "--policy", "fused_score"];
+        MODEL_ARGS
+            .iter()
+            .chain(base.iter())
+            .chain(extra.iter())
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    fn fused_err(extra: &[&str]) -> String {
+        into_config_owned(fused(extra))
+            .expect_err("expected startup rejection")
+            .to_string()
+    }
+
+    /// The shipped defaults, pinned, so a change to one of them is a visible
+    /// edit rather than silent drift.
+    #[test]
+    fn fused_policy_defaults_are_1_0_and_0_7_argmax_at_reference_32() {
+        let c = into_config_owned(fused(&[])).unwrap();
+        let f = c.model.fused_score.expect("fused config built");
+        assert_eq!(f.cache_weight, 1.0);
+        assert_eq!(f.load_weight, 0.7);
+        assert_eq!(f.load_reference, 32);
+        assert_eq!(f.selector, FusedSelectorConfig::Argmax);
+        // The reference default must track the scorer's own constant, not a
+        // second copy of 32 that can drift away from it.
+        assert_eq!(
+            f.load_reference,
+            crate::policies::scoring::load_scorer::DEFAULT_REFERENCE_LOAD,
+        );
+    }
+
+    #[test]
+    fn fused_flags_override_defaults() {
+        let c = into_config_owned(fused(&[
+            "--fused-cache-weight",
+            "2.5",
+            "--fused-load-weight",
+            "0.25",
+            "--fused-load-reference",
+            "64",
+            "--fused-selector",
+            "softmax",
+            "--fused-softmax-temperature",
+            "0.3",
+        ]))
+        .unwrap();
+        let f = c.model.fused_score.expect("fused config built");
+        assert_eq!(f.cache_weight, 2.5);
+        assert_eq!(f.load_weight, 0.25);
+        assert_eq!(f.load_reference, 64);
+        assert_eq!(
+            f.selector,
+            FusedSelectorConfig::Softmax { temperature: 0.3 }
+        );
+    }
+
+    /// A weight of 0 disables one term, which is a legitimate configuration;
+    /// only *both* being zero is rejected. Pinned so the all-zero guard is not
+    /// widened into "no weight may be zero" by a later edit.
+    #[test]
+    fn fused_accepts_a_single_zero_weight() {
+        for (flag, other) in [
+            ("--fused-cache-weight", "--fused-load-weight"),
+            ("--fused-load-weight", "--fused-cache-weight"),
+        ] {
+            let c = into_config_owned(fused(&[flag, "0", other, "1.0"]))
+                .unwrap_or_else(|e| panic!("{flag} 0 alone must be accepted, got: {e}"));
+            let f = c.model.fused_score.expect("fused config built");
+            assert!(f.cache_weight == 0.0 || f.load_weight == 0.0);
+        }
+    }
+
+    #[test]
+    fn non_fused_policy_leaves_fused_none() {
+        let c = into_config_owned(with_model(&[
+            "--worker-urls",
+            "http://x:30000",
+            "--policy",
+            "round_robin",
+        ]))
+        .unwrap();
+        assert!(c.model.fused_score.is_none());
+    }
+
+    /// Each fused flag on its own must be rejected under a non-fused policy —
+    /// looping rather than testing one flag, so adding a sixth flag to the
+    /// struct without adding it to the `tuned_fused` disjunction is caught.
+    #[test]
+    fn rejects_fused_flags_without_fused_policy() {
+        for extra in [
+            vec!["--fused-cache-weight", "1.0"],
+            vec!["--fused-load-weight", "0.5"],
+            vec!["--fused-load-reference", "8"],
+            vec!["--fused-selector", "argmax"],
+            vec!["--fused-softmax-temperature", "0.5"],
+        ] {
+            let args = with_model(
+                &[
+                    &[
+                        "--worker-urls",
+                        "http://x:30000",
+                        "--policy",
+                        "cache_aware_zmq",
+                    ][..],
+                    &extra[..],
+                ]
+                .concat(),
+            );
+            let err = into_config_owned(args).unwrap_err().to_string();
+            assert!(
+                err.contains("require --policy fused_score"),
+                "{extra:?} got: {err}"
+            );
+        }
+    }
+
+    /// Negative values must be passed in the `--flag=-0.5` form: clap parses a
+    /// space-separated `-0.5` as an unknown short flag, so that spelling is
+    /// rejected before `into_config` sees it. Both spellings must fail; only one
+    /// reaches our own message.
+    #[test]
+    fn rejects_negative_or_non_finite_fused_weights() {
+        for flag in ["--fused-cache-weight", "--fused-load-weight"] {
+            for value in ["-0.5", "NaN", "inf"] {
+                let err = fused_err(&[&format!("{flag}={value}")]);
+                assert!(
+                    err.contains(&format!("{flag} must be finite and >= 0 (got {value})")),
+                    "{flag} {value} got: {err}"
+                );
+            }
+            let err = fused_err(&[flag, "-0.5"]);
+            assert!(!err.is_empty(), "space-separated negative must also fail");
+        }
+    }
+
+    #[test]
+    fn rejects_all_zero_fused_weights() {
+        let err = fused_err(&["--fused-cache-weight", "0", "--fused-load-weight", "0"]);
+        assert!(
+            err.contains(
+                "--fused-cache-weight and --fused-load-weight cannot both be 0 \
+                 (every worker would score identically, which is random routing)"
+            ),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_zero_fused_load_reference() {
+        let err = fused_err(&["--fused-load-reference", "0"]);
+        assert!(
+            err.contains("--fused-load-reference must be greater than 0"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_softmax_without_temperature() {
+        let err = fused_err(&["--fused-selector", "softmax"]);
+        assert!(
+            err.contains("--fused-selector softmax requires --fused-softmax-temperature"),
+            "got: {err}"
+        );
+    }
+
+    /// Both the explicit `--fused-selector argmax` and the defaulted (absent)
+    /// selector must reject a temperature — otherwise an operator who forgot
+    /// `--fused-selector softmax` gets argmax routing while believing they
+    /// configured sampling.
+    #[test]
+    fn rejects_temperature_without_softmax_selector() {
+        for extra in [
+            vec!["--fused-softmax-temperature", "0.5"],
+            vec![
+                "--fused-selector",
+                "argmax",
+                "--fused-softmax-temperature",
+                "0.5",
+            ],
+        ] {
+            let err = fused_err(&extra);
+            assert!(
+                err.contains("--fused-softmax-temperature requires --fused-selector softmax"),
+                "{extra:?} got: {err}"
+            );
+        }
+    }
+
+    /// `-1` uses the `=` spelling for the same reason as the weights above.
+    #[test]
+    fn rejects_non_positive_or_non_finite_temperature() {
+        for value in ["0", "-1", "NaN", "inf"] {
+            let err = fused_err(&[
+                "--fused-selector",
+                "softmax",
+                &format!("--fused-softmax-temperature={value}"),
+            ]);
+            assert!(
+                err.contains("--fused-softmax-temperature must be finite and > 0"),
+                "temperature {value} got: {err}"
+            );
+        }
     }
 }
