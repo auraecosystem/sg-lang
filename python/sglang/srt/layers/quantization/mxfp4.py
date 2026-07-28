@@ -28,16 +28,11 @@ from torch.nn.parameter import Parameter
 # cutlass_fused_moe. Its C++ logger reads TLLM_LOG_LEVEL on first kernel launch;
 # setdefault preserves any explicit user override.
 os.environ.setdefault("TLLM_LOG_LEVEL", "INFO")
-from sglang.srt.distributed import get_tp_group
-from sglang.srt.distributed.device_communicators.pynccl_allocator import (
-    use_symmetric_memory,
-)
 from sglang.srt.environ import envs
 from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
 )
-from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.marlin import MarlinMoeQuantInfo
 from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
@@ -60,7 +55,6 @@ from sglang.srt.utils import (
     is_sm120_supported,
     is_triton_kernels_available,
     mxfp_supported,
-    next_power_of_2,
     round_up,
     set_weight_attrs,
     use_intel_amx_backend,
@@ -73,9 +67,7 @@ has_triton_kernels = is_triton_kernels_available()
 
 if is_flashinfer_available():
     from flashinfer import (
-        mxfp8_quantize,
         nvfp4_block_scale_interleave,
-        trtllm_fp4_block_scale_moe,
     )
     from flashinfer.fused_moe.core import (
         get_w2_permute_indices_with_cache,
@@ -1033,19 +1025,19 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             or moe_runner_backend.is_marlin()
         ):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
-        elif (
-            moe_runner_backend.is_flashinfer_mxfp4()
-            and self._fi_kernel == "cutlass_sm90"
+        elif moe_runner_backend.is_flashinfer_mxfp4() and self._fi_kernel in (
+            "cutlass_sm90",
+            "trtllm_sm100",
         ):
-            # Register the fused func at runner construction so the FusedOpPool
-            # lookup at `MoeRunner.__init__` finds it.
-            import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401
-
+            # NOTE: MoeRunner.__init__ (runner.py) imports flashinfer_cutlass
+            # before its FusedOpPool lookup, which is what registers the fused
+            # func. Do not re-add an import here.
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
         else:
-            # Legacy bypass path (e.g. SM100 trtllm-gen under flashinfer_mxfp4)
-            # routes through `apply` without a MoeRunner. TODO(cwan): migrate.
-            pass
+            raise NotImplementedError(
+                f"Mxfp4MoEMethod has no MoeRunner for backend={moe_runner_backend} "
+                f"/ _fi_kernel={self._fi_kernel}."
+            )
 
     def _apply_sm90_cutlass(self, layer, dispatch_output):
         """SM90 (Hopper) MXFP4 x BF16 MoE via FlashInfer's cutlass mixed-input
@@ -1071,6 +1063,30 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             moe_ep_size=layer.moe_ep_size,
             moe_ep_rank=layer.moe_ep_rank,
             padded_hidden=self._padded_hidden,
+        )
+        return self.runner.run(dispatch_output, quant_info)
+
+    def _apply_sm100_trtllm_gen(self, layer, dispatch_output):
+        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+            FlashInferTrtllmGenMxfp4MoeQuantInfo,
+        )
+
+        quant_info = FlashInferTrtllmGenMxfp4MoeQuantInfo(
+            w13_weight=layer.w13_weight,
+            w2_weight=layer.w2_weight,
+            w13_weight_scale=layer.w13_weight_scale,
+            w2_weight_scale=layer.w2_weight_scale,
+            w13_weight_bias=layer.w13_weight_bias,
+            w2_weight_bias=layer.w2_weight_bias,
+            gemm1_alpha=layer.gemm1_alpha,
+            gemm1_beta=layer.gemm1_beta,
+            gemm1_clamp_limit=layer.gemm1_clamp_limit,
+            global_num_experts=layer.num_experts,
+            local_expert_offset=layer.moe_ep_rank * layer.num_local_experts,
+            local_num_experts=layer.num_local_experts,
+            intermediate_size_per_partition=self.intermediate_size_per_partition,
+            hidden_size=self.hidden_size,
+            flashinfer_mxfp4_moe_precision=self.flashinfer_mxfp4_moe_precision,
         )
         return self.runner.run(dispatch_output, quant_info)
 
@@ -1150,74 +1166,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         if self._fi_kernel == "cutlass_sm90":
             return self._apply_sm90_cutlass(layer, dispatch_output)
         if self.use_flashinfer:
-            # When bf16 mode is enabled, we don't need to quantize the input,
-            # TRT-LLM automatically handles quantization in the kernel implementation and pipelines it with GEMM operations,
-            # which can theoretically improve performance
-            origin_hidden_states_dim = x.shape[-1]
-            if self.flashinfer_mxfp4_moe_precision == "bf16":
-                assert x.dtype == torch.bfloat16
-                x_quant = x
-                x_scale = None
-
-                # May be fused later if this code branch is frequently needed
-                if self.hidden_size != origin_hidden_states_dim:
-                    x_quant = torch.nn.functional.pad(
-                        x_quant,
-                        (0, self.hidden_size - origin_hidden_states_dim),
-                        mode="constant",
-                        value=0.0,
-                    )
-            elif self.flashinfer_mxfp4_moe_precision == "default":
-                x_quant, x_scale = mxfp8_quantize(x, False, alignment=self.hidden_size)
-                x_scale = x_scale.view(torch.float8_e4m3fn).reshape(*x.shape[:-1], -1)
-            else:
-                raise NotImplementedError()
-
-            assert x_quant.shape[-1] == self.hidden_size
-            assert TopKOutputChecker.format_is_bypassed(topk_output)
-
-            top_k = topk_output.topk_config.top_k
-            router_logits = topk_output.router_logits
-
-            with use_symmetric_memory(
-                get_tp_group(), disabled=not is_allocation_symmetric()
-            ):
-                num_tokens = x_quant.shape[0]
-                hidden_size = origin_hidden_states_dim
-                symm_output = torch.empty(
-                    num_tokens, hidden_size, dtype=torch.bfloat16, device=x_quant.device
-                )
-            trtllm_gen_output = trtllm_fp4_block_scale_moe(
-                router_logits.to(torch.bfloat16),
-                None,  # routing_bias
-                x_quant,
-                x_scale,
-                layer.w13_weight,  # uint8 (e2m1 x 2)
-                layer.w13_weight_scale,  # uint8 (e4m3 x 2)
-                layer.w13_weight_bias,  # fp32 per expert per channel
-                layer.gemm1_alpha,  # fp32 per expert
-                layer.gemm1_beta,  # fp32 per expert
-                layer.gemm1_clamp_limit,  # fp32 per expert
-                layer.w2_weight,  # uint8 (e2m1 x 2)
-                layer.w2_weight_scale,  # ue8m0
-                layer.w2_weight_bias,  # fp32 per expert per channel
-                None,  # output1_scale_scalar
-                None,  # output1_scale_gate_scalar
-                None,  # output2_scale_scalar
-                layer.num_experts,
-                top_k,
-                None,  # n_group      # TODO: support n_group
-                None,  # topk_group   # TODO: support topk_group
-                self.intermediate_size_per_partition,  # padded to multiple of 256
-                layer.moe_ep_rank * layer.num_local_experts,  # local_expert_offset
-                layer.num_local_experts,  # local num experts
-                None,  # routed_scaling_factor
-                1,  # routing_method_type, renormalize
-                True,  # do finalize
-                tune_max_num_tokens=next_power_of_2(x_quant.shape[0]),
-                output=symm_output,
-            )[0]
-            return StandardCombineInput(hidden_states=trtllm_gen_output)
+            return self._apply_sm100_trtllm_gen(layer, dispatch_output)
         if _use_aiter:
             from sglang.srt.layers.moe.moe_runner.aiter import (
                 AiterMoeQuantInfo,
