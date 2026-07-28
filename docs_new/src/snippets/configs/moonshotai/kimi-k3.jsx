@@ -647,11 +647,16 @@ export const config = {
     ],
   },
 
+  // Verification marks: every cell carries "Final Verification In Progress" —
+  // the recipe runs, but its serving round on the final weights and current
+  // code is still open. Flip a cell to `verified: true` (and drop its
+  // `verificationStatus`) once that round lands.
   cells: [
     {
       match: { hw: "b300", pdMode: "unified", strategy: "low-latency" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -670,6 +675,7 @@ export const config = {
       match: { hw: "b300", pdMode: "unified", strategy: "balanced" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -688,6 +694,7 @@ export const config = {
       match: { hw: "b300", pdMode: "unified", strategy: "high-throughput" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       redirect: true,
       warn: "High-Throughput is the large-scale lane: pick a Cluster Size and a Large-Scale Preset in the [Playground](#playground) to compose the DP x EP command on top of this hardware's Balanced recipe.",
       env: [],
@@ -709,6 +716,7 @@ export const config = {
       match: { hw: "b200", pdMode: "unified", strategy: "low-latency" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -729,6 +737,7 @@ export const config = {
       match: { hw: "b200", pdMode: "unified", strategy: "balanced" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -750,6 +759,7 @@ export const config = {
       match: { hw: "b200", pdMode: "unified", strategy: "high-throughput" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       redirect: true,
       warn: "High-Throughput is the large-scale lane: pick a Cluster Size and a Large-Scale Preset in the [Playground](#playground) to compose the DP x EP command on top of this hardware's Balanced recipe.",
       env: [],
@@ -774,6 +784,7 @@ export const config = {
       match: { hw: "b200", pdMode: "unified", strategy: "long-context" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -798,6 +809,7 @@ export const config = {
       match: { hw: "mi350x", pdMode: "unified", strategy: "balanced" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_USE_AITER=1",
         "SGLANG_AITER_K3_OPT=1",
@@ -823,6 +835,7 @@ export const config = {
       match: { hw: "mi355x", pdMode: "unified", strategy: "balanced" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_USE_AITER=1",
         "SGLANG_AITER_K3_OPT=1",
@@ -849,6 +862,7 @@ export const config = {
       match: { hw: "h100", pdMode: "unified", strategy: "low-latency" },
       nnodes: 4,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_CUMEM_ENABLE=1",
         "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
@@ -880,6 +894,7 @@ export const config = {
       match: { hw: "h100", pdMode: "unified", strategy: "balanced" },
       nnodes: 4,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_CUMEM_ENABLE=1",
         "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
@@ -911,6 +926,7 @@ export const config = {
       match: { hw: "h100", pdMode: "unified", strategy: "high-throughput" },
       nnodes: 4,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_CUMEM_ENABLE=1",
         "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
@@ -941,6 +957,7 @@ export const config = {
       match: { hw: "h200", pdMode: "unified", strategy: "low-latency" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_MNNVL_ENABLE=1",
         "NCCL_CUMEM_ENABLE=1",
@@ -966,6 +983,7 @@ export const config = {
       match: { hw: "h200", pdMode: "unified", strategy: "balanced" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_MNNVL_ENABLE=1",
         "NCCL_CUMEM_ENABLE=1",
@@ -991,6 +1009,7 @@ export const config = {
       match: { hw: "h200", pdMode: "unified", strategy: "high-throughput" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_MNNVL_ENABLE=1",
         "NCCL_CUMEM_ENABLE=1",
@@ -1016,6 +1035,7 @@ export const config = {
       match: { hw: "gb300", pdMode: "unified", strategy: "low-latency" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
@@ -1037,6 +1057,7 @@ export const config = {
       match: { hw: "gb300", pdMode: "unified", strategy: "balanced" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
@@ -1056,6 +1077,7 @@ export const config = {
       match: { hw: "gb300", pdMode: "unified", strategy: "high-throughput" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       redirect: true,
       warn: "High-Throughput is the large-scale lane: pick a Cluster Size and a Large-Scale Preset in the [Playground](#playground) to compose the DP x EP command on top of this hardware's Balanced recipe.",
       env: [
@@ -1078,6 +1100,7 @@ export const config = {
       match: { hw: "gb200", pdMode: "unified", strategy: "low-latency" },
       nnodes: 4,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
@@ -1098,6 +1121,7 @@ export const config = {
       match: { hw: "gb200", pdMode: "unified", strategy: "balanced" },
       nnodes: 4,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
@@ -1118,6 +1142,7 @@ export const config = {
       match: { hw: "gb200", pdMode: "unified", strategy: "high-throughput" },
       nnodes: 4,
       verified: false,
+      verificationStatus: "in-progress",
       redirect: true,
       warn: "High-Throughput is the large-scale lane: pick a Cluster Size and a Large-Scale Preset in the [Playground](#playground) to compose the DP x EP command on top of this hardware's Balanced recipe.",
       env: [
@@ -1147,6 +1172,7 @@ export const config = {
       match: { hw: "b300", pdMode: "prefill", strategy: "default" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -1174,6 +1200,7 @@ export const config = {
       match: { hw: "b300", pdMode: "prefill", strategy: "long-context" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -1199,6 +1226,7 @@ export const config = {
       match: { hw: "gb300", pdMode: "prefill", strategy: "default" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
@@ -1223,6 +1251,7 @@ export const config = {
       match: { hw: "gb300", pdMode: "prefill", strategy: "long-context" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
@@ -1297,6 +1326,7 @@ export const config = {
       match: { hw: "b300", pdMode: "decode", strategy: "balanced" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -1318,6 +1348,7 @@ export const config = {
       match: { hw: "b300", pdMode: "decode", strategy: "low-latency" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -1339,6 +1370,7 @@ export const config = {
       match: { hw: "b300", pdMode: "decode", strategy: "high-throughput" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -1360,6 +1392,7 @@ export const config = {
       match: { hw: "b200", pdMode: "decode", strategy: "low-latency" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -1382,6 +1415,7 @@ export const config = {
       match: { hw: "b200", pdMode: "decode", strategy: "balanced" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -1405,6 +1439,7 @@ export const config = {
       match: { hw: "b200", pdMode: "decode", strategy: "high-throughput" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [],
       flags: [
         "--trust-remote-code",
@@ -1428,6 +1463,7 @@ export const config = {
       match: { hw: "mi350x", pdMode: "decode", strategy: "balanced" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_USE_AITER=1",
         "SGLANG_AITER_K3_OPT=1",
@@ -1454,6 +1490,7 @@ export const config = {
       match: { hw: "mi355x", pdMode: "decode", strategy: "balanced" },
       nnodes: 1,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_USE_AITER=1",
         "SGLANG_AITER_K3_OPT=1",
@@ -1480,6 +1517,7 @@ export const config = {
       match: { hw: "h100", pdMode: "decode", strategy: "low-latency" },
       nnodes: 4,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_CUMEM_ENABLE=1",
         "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
@@ -1511,6 +1549,7 @@ export const config = {
       match: { hw: "h100", pdMode: "decode", strategy: "balanced" },
       nnodes: 4,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_CUMEM_ENABLE=1",
         "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
@@ -1542,6 +1581,7 @@ export const config = {
       match: { hw: "h100", pdMode: "decode", strategy: "high-throughput" },
       nnodes: 4,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_CUMEM_ENABLE=1",
         "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
@@ -1573,6 +1613,7 @@ export const config = {
       match: { hw: "h200", pdMode: "decode", strategy: "low-latency" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_MNNVL_ENABLE=1",
         "NCCL_CUMEM_ENABLE=1",
@@ -1599,6 +1640,7 @@ export const config = {
       match: { hw: "h200", pdMode: "decode", strategy: "balanced" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_MNNVL_ENABLE=1",
         "NCCL_CUMEM_ENABLE=1",
@@ -1625,6 +1667,7 @@ export const config = {
       match: { hw: "h200", pdMode: "decode", strategy: "high-throughput" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "NCCL_MNNVL_ENABLE=1",
         "NCCL_CUMEM_ENABLE=1",
@@ -1651,6 +1694,7 @@ export const config = {
       match: { hw: "gb300", pdMode: "decode", strategy: "low-latency" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
@@ -1673,6 +1717,7 @@ export const config = {
       match: { hw: "gb300", pdMode: "decode", strategy: "balanced" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
@@ -1695,6 +1740,7 @@ export const config = {
       match: { hw: "gb300", pdMode: "decode", strategy: "high-throughput" },
       nnodes: 2,
       verified: false,
+      verificationStatus: "in-progress",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
