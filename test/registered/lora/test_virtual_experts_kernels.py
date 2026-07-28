@@ -23,7 +23,6 @@ Usage:
     python -m pytest test/registered/lora/test_virtual_experts_kernels.py -v
 """
 
-import importlib.util
 import unittest
 
 import torch
@@ -274,12 +273,12 @@ class TestAlignBlockSizeTorchSentinelBucket(_AlignBlockSizeSentinelBucketBase):
         return _align_block_size_torch(topk_ids, block_size, num_experts)
 
 
-@unittest.skipUnless(
-    is_cuda() and importlib.util.find_spec("tvm_ffi") is not None,
+@unittest.skipIf(
+    is_xpu(),
     "_align_block_size_jit builds a CUDA JIT kernel via tvm_ffi.load_inline "
-    "(requires a CUDA/nvcc install); it cannot run on non-CUDA platforms such "
-    "as XPU. The torch variant (TestAlignBlockSizeTorchSentinelBucket) covers "
-    "the same alignment logic on those platforms.",
+    "(requires a CUDA/nvcc install); it cannot run on XPU. The torch variant "
+    "(TestAlignBlockSizeTorchSentinelBucket) covers the same alignment logic "
+    "on that platform.",
 )
 class TestAlignBlockSizeJitSentinelBucket(_AlignBlockSizeSentinelBucketBase):
     """Test the CUDA JIT kernel path (with fused_sanitize_expert_ids, as in

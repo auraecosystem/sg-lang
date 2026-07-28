@@ -57,6 +57,10 @@ class TestLoRAOverlapLoaderUnitTests(CustomTestCase):
         self.mock_stream = MagicMock(spec=CudaStream)
         self.mock_stream_context = MagicMock()
         self.mock_event = MagicMock(spec=CudaEvent)
+        # Model a genuinely in-flight async load: on CUDA, query() is False
+        # immediately after record() (the copy is still running on the side
+        # stream). Tests that need completion flip query.return_value to True.
+        self.mock_event.query.return_value = False
 
         self.mock_device_module.Stream.return_value = self.mock_stream
         self.mock_device_module.stream.return_value = self.mock_stream_context

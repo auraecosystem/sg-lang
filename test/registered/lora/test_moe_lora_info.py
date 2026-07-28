@@ -74,12 +74,15 @@ def test_compute_moe_lora_info_expands_segments(use_preallocated_buffers: bool):
         assert actual_mapping.data_ptr() == token_lora_mapping.data_ptr()
 
 
-@pytest.mark.skipif(
-    not (hasattr(torch, "cuda") and torch.cuda.is_available()),
-    reason="The launch-coverage assertion guards the CUDA triton kernel path only; "
-    "non-CUDA devices (e.g. XPU) use the pure-torch fallback which has no such launch.",
-)
 def test_compute_moe_lora_info_rejects_undercovered_launch():
+    """An undersized ``max_len`` is rejected on every device.
+
+    ``max_len`` sizes the token-mapping launch grid: one tile row per segment
+    must cover every token, or the tail of ``token_lora_mapping`` is left
+    unwritten. The geometry check is plain integer math, so it runs on the
+    fallback devices too -- a caller that miscomputes ``max_len`` fails loudly
+    on XPU instead of surfacing only once the batch reaches a CUDA host.
+    """
     device = DEVICE
     seg_indptr = torch.tensor([0, 300], dtype=torch.int32, device=device)
     weight_indices = torch.tensor([0], dtype=torch.int32, device=device)

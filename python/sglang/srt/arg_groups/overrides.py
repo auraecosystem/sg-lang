@@ -1149,10 +1149,19 @@ _MAMBA_EXTRA_BUFFER_ARCHS = frozenset(
 
 def supports_mamba_cache_extra_buffer(view: Any, model_arch: str) -> bool:
     """Whether ``model_arch`` supports the extra_buffer strategy on the
-    configured linear-attention backend (pure read)."""
-    if model_arch in _MAMBA_EXTRA_BUFFER_ARCHS:
-        return view.linear_attn_backend == "triton"
-    return False
+    configured linear-attention backend (pure read).
+
+    The extra_buffer strategy is backed by FLA (Flash Linear Attention), which
+    only has kernels for CUDA/MUSA/NPU/ROCm. On other devices (e.g. XPU) the
+    strategy cannot run, so the ``auto`` resolution must fall back to
+    ``no_buffer`` here rather than picking extra_buffer and tripping the
+    device assert in ``_validate_mamba_extra_buffer``.
+    """
+    if model_arch not in _MAMBA_EXTRA_BUFFER_ARCHS:
+        return False
+    if not (is_cuda() or is_musa() or is_npu() or is_hip()):
+        return False
+    return view.linear_attn_backend == "triton"
 
 
 @register_post_process
