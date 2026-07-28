@@ -25,6 +25,15 @@ def _default_hip() -> bool:
         return False
 
 
+def _default_cache_subdir(name: str) -> str:
+    """A directory under SGLANG_CACHE_DIR, for env defaults that track it.
+
+    Pass as a callable default: SGLANG_CACHE_DIR is declared further down the
+    Envs body, and resolving late also lets tests override it.
+    """
+    return os.path.join(os.path.expanduser(envs.SGLANG_CACHE_DIR.get()), name)
+
+
 class EnvField:
     _allow_set_name = True
 
@@ -692,7 +701,8 @@ class Envs:
     SGLANG_JIT_DEEPGEMM_FAST_WARMUP = EnvBool(False)
     SGLANG_JIT_DEEPGEMM_COMPILE_WORKERS = EnvInt(4)
     SGLANG_IN_DEEPGEMM_PRECOMPILE_STAGE = EnvBool(False)
-    SGLANG_DG_CACHE_DIR = EnvStr(os.path.expanduser("~/.cache/deep_gemm"))
+    # Resolved lazily so it tracks SGLANG_CACHE_DIR, which is defined below.
+    SGLANG_DG_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("deep_gemm"))
     SGLANG_DG_USE_NVRTC = EnvBool(False)
     SGLANG_USE_DEEPGEMM_BMM = EnvBool(False)
     SGLANG_DEEPGEMM_SANITY_CHECK = EnvBool(False)
@@ -1212,6 +1222,28 @@ def _warn_deprecated_env_to_cli_flag(env_name: str, suggestion: str):
         warnings.warn(f"Environment variable {env_name} is deprecated. {suggestion}")
 
 
+def _redirect_third_party_caches():
+    """Point third-party JIT caches at SGLANG_CACHE_DIR, so a run's compiled
+    kernels can be cleaned, warmed or volume-mounted as one directory.
+
+    Must run before torch and FlashInfer are imported: FlashInfer resolves its
+    workspace at import time, and torch writes TORCHINDUCTOR_CACHE_DIR into the
+    environment itself, so a later setdefault is a no-op. sglang/__init__.py
+    imports this module first for that reason.
+    """
+    base = os.path.expanduser(envs.SGLANG_CACHE_DIR.get())
+    defaults = {
+        "TRITON_CACHE_DIR": os.path.join(base, "triton"),
+        "TORCHINDUCTOR_CACHE_DIR": os.path.join(base, "inductor"),
+        "CUDA_CACHE_PATH": os.path.join(base, "nv"),
+        # FlashInfer appends ".cache/flashinfer" to this base itself, so this
+        # is the base dir rather than the final cache dir.
+        "FLASHINFER_WORKSPACE_BASE": base,
+    }
+    for key, value in defaults.items():
+        os.environ.setdefault(key, value)
+
+
 def _convert_SGL_to_SGLANG():
     _print_deprecated_env("SGLANG_GC_LOG", "SGLANG_LOG_GC")
     _print_deprecated_env(
@@ -1256,6 +1288,8 @@ def _convert_SGL_to_SGLANG():
 
 
 _convert_SGL_to_SGLANG()
+# After the SGL_ -> SGLANG_ rewrite, so a legacy SGL_CACHE_DIR is honored.
+_redirect_third_party_caches()
 _warn_deprecated_env_to_cli_flag(
     "SGLANG_ENABLE_GRPC",
     "Please use '--grpc-port' to enable the native gRPC server.",

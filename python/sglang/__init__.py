@@ -1,5 +1,13 @@
 # SGLang public APIs
 
+# Imported for its side effect of routing third-party JIT caches under
+# SGLANG_CACHE_DIR. Must come before anything that pulls in torch, which writes
+# TORCHINDUCTOR_CACHE_DIR into the environment itself at import time and would
+# otherwise win. The module is stdlib-only, so importing it here is cheap.
+from sglang.srt import environ as _environ
+
+del _environ
+
 # Install stubs early for platforms where certain dependencies are unavailable
 # (e.g. macOS/MPS has no triton, and torch.mps lacks Stream / set_device /
 # get_device_properties).  This must run before any downstream imports.
