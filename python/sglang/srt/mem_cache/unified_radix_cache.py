@@ -69,6 +69,7 @@ from sglang.srt.observability.metrics_collector import (
 from sglang.srt.session.streaming_session import StreamingSession
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.cache_controller import HiCacheAck
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.mem_cache.cache_init_params import CacheInitParams
     from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
@@ -78,6 +79,14 @@ if TYPE_CHECKING:
 
 
 T = TypeVar("T")
+
+# Metric label per component, matching the host pool names used by
+# write_back_tokens_total and the host occupancy gauges.
+_COMPONENT_POOL_LABEL = {
+    ComponentType.FULL: PoolName.KV.value,
+    ComponentType.SWA: PoolName.SWA.value,
+    ComponentType.MAMBA: PoolName.MAMBA.value,
+}
 
 
 COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
@@ -515,16 +524,20 @@ class UnifiedRadixCache(BasePrefixCache):
                         written = self._execute_and_commit_kv_backup(
                             backup_kv, write_back=True
                         )
+                        freed_before_drop = dict(tracker)
                         if written > 0:
                             self.writing_check(write_back=True)
                             self._demote(node_id, tracker)
                         elif self._drop_subtree_no_host(node_id, tracker):
+                            self._record_dropped_tokens(tracker, freed_before_drop)
                             logger.warning(
                                 "write_back: KV subtree dropped without backup "
                                 "due to host memory pressure, root node %d",
                                 node_id,
                             )
                         else:
+                            if self.metrics_collector is not None:
+                                self.metrics_collector.increment_drop_declined()
                             logger.warning(
                                 "write_back: backup failed under host memory "
                                 "pressure but subtree drop declined (node "
@@ -534,6 +547,23 @@ class UnifiedRadixCache(BasePrefixCache):
                             )
             finally:
                 self.tree_core.evict_device_end(ct)
+
+    def _record_dropped_tokens(
+        self,
+        tracker: dict[ComponentType, int],
+        freed_before_drop: dict[ComponentType, int],
+    ) -> None:
+        """Record per-pool tokens dropped without backup under host pressure."""
+        if self.metrics_collector is None:
+            return
+        for ct, freed in tracker.items():
+            dropped = freed - freed_before_drop[ct]
+            if dropped > 0:
+                self.metrics_collector.increment_dropped_tokens(
+                    num_tokens=dropped,
+                    reason="host_pressure",
+                    pool=_COMPONENT_POOL_LABEL[ct],
+                )
 
     def inc_lock_ref(self, node_id: NodeId) -> IncLockRefResult:
         result = self.session.try_inc_lock_ref(node_id)
@@ -1726,6 +1756,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     for ack_id in ack.node_ids:
                         if ack_id in self.ongoing_write_through:
                             self._finish_write_through_ack(ack_id)
+                    self._log_write_ack_metrics(ack)
                 cc.ack_write_queue.clear()
                 assert len(self.ongoing_write_through) == 0
             return
@@ -1749,7 +1780,21 @@ class UnifiedRadixCache(BasePrefixCache):
             ack.finish_event.synchronize()
             for ack_id in ack.node_ids:
                 self._finish_write_through_ack(ack_id)
+            self._log_write_ack_metrics(ack)
             finish_count -= 1
+
+    def _log_write_ack_metrics(self, ack: HiCacheAck) -> None:
+        """Record D->H backup volume and duration for a completed write ack."""
+        if self.metrics_collector is None:
+            return
+        for pool, num_tokens in (ack.num_tokens_by_pool or {}).items():
+            if num_tokens > 0:
+                self.metrics_collector.increment_write_back_num_tokens(
+                    num_tokens=num_tokens, pool=pool
+                )
+        if ack.timing_enabled:
+            duration_ms = ack.start_event.elapsed_time(ack.finish_event)
+            self.metrics_collector.observe_write_back_duration(duration_ms / 1000.0)
 
     def loading_check(self) -> None:
         """Poll load-back completions."""
