@@ -15,6 +15,10 @@ from .utils import make_name
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 
+if _is_xpu:
+    import sgl_kernel.fused_k_norm_rope_flashmla as _fused_k_norm_rope_flashmla
+    import sgl_kernel.fused_q_norm_rope as _fused_q_norm_rope
+
 
 @cache_once
 def _jit_fused_rope_module():
@@ -145,6 +149,9 @@ def fused_q_norm_rope(
     positions: torch.Tensor,
 ) -> None:
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    if _is_xpu:
+        _fused_q_norm_rope(q_input, q_output, freqs_real, positions, eps)
+        return
     head_dim = q_input.shape[-1]
     rope_dim = freqs_real.shape[-1]
     module = _jit_main_q_norm_rope_module(q_input.dtype, head_dim, rope_dim)
@@ -268,6 +275,11 @@ def fused_k_norm_rope_flashmla(
     page_size: int,
 ) -> None:
     freqs_real = torch.view_as_real(freqs_cis).flatten(-2)
+    if _is_xpu:
+        _fused_k_norm_rope_flashmla(
+            kv, kv_weight, freqs_real, positions, out_loc, kvcache, eps, page_size
+        )
+        return
     head_dim = kv.shape[-1]
     rope_dim = freqs_real.shape[-1]
     module = _jit_main_k_norm_rope_flashmla_module(
