@@ -776,16 +776,27 @@ class NixlKVManager(CommonKVManager):
             # therefore interleave one group per UNIQUE source head-slice (i.e. per
             # unique decode rank), not one group per decode rank -- otherwise it
             # addresses past the registered KV region and prep_xfer_dlist raises
-            # NIXL_ERR_NOT_FOUND. This mirrors the replicated-KV head map that
-            # compute_head_slice_params (and the mooncake backend) already use.
-            dst_tp_rank_in_group = decode_kv_args.decode_tp_rank % decode_tp_size
+            # NIXL_ERR_NOT_FOUND.
+            #
+            # Reuse the shared replicated-KV head map (integer division under
+            # replication, not modulo) that the mooncake backend already relies
+            # on, so the two backends stay in sync.
+            from sglang.srt.disaggregation.common.staging_buffer import (
+                compute_head_slice_params,
+            )
+
+            src_head_start, num_heads_to_send, _, _ = compute_head_slice_params(
+                prefill_tp_size,
+                decode_tp_size,
+                self.kv_args.engine_rank,
+                decode_kv_args.decode_tp_rank,
+                total_kv_heads,
+            )
+            # num_groups (distinct head-groups packed in one prefill rank's src
+            # region) and head_group_idx (this peer's group) are NIXL-specific and
+            # not returned by the shared helper, so derive them here.
             dst_replication = max(1, decode_tp_size // total_kv_heads)
             num_groups = decode_tp_size // prefill_tp_size // dst_replication
-            num_heads_to_send = dst_heads_per_rank
-            unique_dst_head_idx = dst_tp_rank_in_group // dst_replication
-            src_head_start = (
-                unique_dst_head_idx * dst_heads_per_rank
-            ) % src_heads_per_rank
             head_group_idx = src_head_start // dst_heads_per_rank
             dst_head_offset = 0
 
