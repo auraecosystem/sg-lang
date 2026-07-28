@@ -20,6 +20,7 @@ PR #25090 vs #14194):
   - cp_lse_ag_out_rs_mla: Triton (log2/exp2) correction / reduce-scatter
 """
 
+import contextlib
 import warnings
 from typing import Optional
 
@@ -35,6 +36,7 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -44,6 +46,25 @@ def _warn_deprecated_dcp_accessor(name: str, replacement: str) -> None:
         DeprecationWarning,
         stacklevel=2,
     )
+
+
+# DCP shards only the TARGET's decode/verify. The speculative DRAFT model runs
+# unsharded (dcp_size=1, its own small KV pool); disable DCP for the duration of
+# any draft forward so its (MLA) attention + KV write stay full and match its
+def draft_forward_guard(is_draft: bool):
+    """Run a (draft) forward with DCP disabled.
+
+    The draft model's KV pool is deliberately unsharded (dcp_size=1), so every DCP
+    branch must see dcp_enabled == False for the whole draft forward. Implemented
+    over ParallelContext.override so the authoritative get_parallel().dcp_enabled
+    (and the deprecated module accessors that delegate to it) are all covered.
+    No-op when is_draft is False.
+    """
+    if not is_draft:
+        return contextlib.nullcontext()
+    from sglang.srt.runtime_context import get_parallel
+
+    return get_parallel().override(dcp_enabled=False)
 
 
 def dcp_enabled() -> bool:
@@ -146,8 +167,9 @@ def _all_gather_dcp_kv_cache(kv_a: torch.Tensor):
     gathered_kv_a = kv_a.new_empty(
         (kv_a.shape[0] * dcp_world_size, *kv_a.shape[1:]),
     )
-    # pynccl has no fp8 dtype; all-gather is a byte copy, so transport an fp8 KV
-    # cache as raw bytes via a uint8 view (works with --kv-cache-dtype fp8_*).
+    # pynccl's ncclDataTypeEnum has no fp8 entry, but all-gather is a pure byte
+    # copy — transport an fp8 KV cache (fp8_e4m3 / fp8_e5m2) as raw bytes via a
+    # uint8 view (shared storage) so DCP works with --kv-cache-dtype fp8_*.
     if kv_a.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
         parallel.dcp_group.all_gather_into_tensor(
             gathered_kv_a.view(torch.uint8), kv_a.contiguous().view(torch.uint8)
@@ -205,8 +227,9 @@ def all_gather_kv_cache_for_mha_extend(
         [kv_a.shape[-1], k_pe.shape[-1]], dim=-1
     )
     prefix_kv_a = prefix_kv_a.squeeze(1)
-    # torch.cat can't promote fp8 (gathered prefix) + bf16 (current extend), so
-    # align dtypes first (dequant the fp8 prefix; exact for the scale=1.0 default).
+    # fp8 KV cache: the gathered prefix is fp8 (from the pool) while the current
+    # extend kv_a/k_pe are bf16 — torch.cat below cannot promote fp8+bf16, so
+    # align dtypes (dequantize the fp8 prefix; exact for the scale=1.0 default).
     if prefix_kv_a.dtype != kv_a.dtype:
         prefix_kv_a = prefix_kv_a.to(kv_a.dtype)
     if prefix_k_pe.dtype != k_pe.dtype:
@@ -253,6 +276,96 @@ def all_gather_q_for_mla_decode(
     return q_nope_out, q_pe
 
 
+# --- SGLANG_DCP_EXTEND_PREFETCH: pipeline the per-layer extend KV all-gather ---
+# The extend path re-gathers the sharded PREFIX per layer (measured +3.55 ms/step
+# at cc16 mix). The prefix pool content is historical — static within a forward —
+# so layer L+1's gather can run on a side stream while layer L computes. The
+# consumer copy into dcp_kv_buffer is unchanged (the inline path pays it too).
+# Layer registry warms on the first chunk (all layers inline once); afterwards
+# every layer except layer 0 of each chunk consumes a prefetched gather.
+# Same collective order on every rank (identical layer schedule) => NCCL-safe.
+class _DcpExtendPrefetcher:
+    def __init__(self):
+        self._stream = None
+        self._event = None
+        self._registry = {}  # layer_id -> attn_mqa (warm-up on first pass)
+        self._order = []  # ascending layer ids
+        self._pending = None  # (layer_id, sig, gathered, keepalive)
+
+    def _lazy_init(self):
+        if self._stream is None:
+            self._stream = torch.cuda.Stream()
+            self._event = torch.cuda.Event()
+
+    @staticmethod
+    def _sig(dcp_local_prefix_kv_indices, dcp_extend_prefix_lens_sum):
+        return (
+            dcp_local_prefix_kv_indices.data_ptr(),
+            int(dcp_extend_prefix_lens_sum),
+        )
+
+    def register(self, attn_mqa):
+        lid = attn_mqa.layer_id
+        if lid not in self._registry:
+            self._registry[lid] = attn_mqa
+            self._order = sorted(self._registry)
+
+    def consume(self, layer_id, sig):
+        """Return the prefetched gathered prefix for (layer_id, sig), or None."""
+        if self._pending is None:
+            return None
+        plid, psig, gathered, _keep = self._pending
+        self._pending = None
+        if plid != layer_id or psig != sig:
+            # batch/chunk changed or schedule skipped a layer — discard safely
+            # (the side stream finished or will finish into a dead buffer).
+            torch.cuda.current_stream().wait_event(self._event)
+            return None
+        torch.cuda.current_stream().wait_event(self._event)
+        return gathered
+
+    def issue_next(
+        self,
+        layer_id,
+        token_to_kv_pool,
+        extend_prefix_lens_cpu,
+        dcp_local_prefix_kv_indices,
+        dcp_extend_prefix_lens_sum,
+    ):
+        """Issue the NEXT registered layer's prefix gather on the side stream."""
+        if torch.cuda.is_current_stream_capturing():
+            return
+        try:
+            nxt = self._order[self._order.index(layer_id) + 1]
+        except (ValueError, IndexError):
+            return  # last layer (next chunk's layer 0 stays inline) or unwarmed
+        attn_next = self._registry[nxt]
+        self._lazy_init()
+        lens_cpu = torch.tensor(extend_prefix_lens_cpu)
+        self._stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(self._stream):
+            cache_k_nope, cache_k_rope = token_to_kv_pool.get_mla_kv_buffer(
+                attn_next,
+                dcp_local_prefix_kv_indices,
+            )
+            gathered = all_gather_kv_cache_for_dcp(
+                cache_k_nope,
+                cache_k_rope,
+                lens_cpu,
+                prefix_starts_cpu=torch.zeros_like(lens_cpu),
+            )
+            self._event.record(self._stream)
+        self._pending = (
+            nxt,
+            self._sig(dcp_local_prefix_kv_indices, dcp_extend_prefix_lens_sum),
+            gathered,
+            (cache_k_nope, cache_k_rope),
+        )
+
+
+_extend_prefetcher = _DcpExtendPrefetcher()
+
+
 def all_gather_kv_cache_for_mla_extend(
     token_to_kv_pool,
     attn_mqa,
@@ -264,19 +377,38 @@ def all_gather_kv_cache_for_mla_extend(
     k_nope,
     k_pe,
 ):
-    cache_k_nope, cache_k_rope = token_to_kv_pool.get_mla_kv_buffer(
-        attn_mqa,
-        dcp_local_prefix_kv_indices,
-    )
-    extend_prefix_lens_cpu = torch.tensor(extend_prefix_lens_cpu)
-    # all gather kv cache into forward_batch.attn_dcp_metadata.dcp_kv_buffer
-    gathered_kv = all_gather_kv_cache_for_dcp(
-        cache_k_nope,
-        cache_k_rope,
-        extend_prefix_lens_cpu,
-        prefix_starts_cpu=torch.zeros_like(extend_prefix_lens_cpu),
-    )
+    prefetch_on = envs.SGLANG_DCP_EXTEND_PREFETCH.get()
+    gathered_kv = None
+    if prefetch_on:
+        _extend_prefetcher.register(attn_mqa)
+        gathered_kv = _extend_prefetcher.consume(
+            attn_mqa.layer_id,
+            _DcpExtendPrefetcher._sig(
+                dcp_local_prefix_kv_indices, dcp_extend_prefix_lens_sum
+            ),
+        )
+    if gathered_kv is None:
+        cache_k_nope, cache_k_rope = token_to_kv_pool.get_mla_kv_buffer(
+            attn_mqa,
+            dcp_local_prefix_kv_indices,
+        )
+        lens_cpu = torch.tensor(extend_prefix_lens_cpu)
+        # all gather kv cache into forward_batch.attn_dcp_metadata.dcp_kv_buffer
+        gathered_kv = all_gather_kv_cache_for_dcp(
+            cache_k_nope,
+            cache_k_rope,
+            lens_cpu,
+            prefix_starts_cpu=torch.zeros_like(lens_cpu),
+        )
     dcp_kv_buffer[:dcp_extend_prefix_lens_sum] = gathered_kv
+    if prefetch_on:
+        _extend_prefetcher.issue_next(
+            attn_mqa.layer_id,
+            token_to_kv_pool,
+            extend_prefix_lens_cpu,
+            dcp_local_prefix_kv_indices,
+            dcp_extend_prefix_lens_sum,
+        )
 
     # copy local kv cache into forward_batch.attn_dcp_metadata.dcp_kv_buffer
     dcp_kv_buffer[
@@ -363,9 +495,11 @@ def all_gather_kv_cache_for_dcp(
 
 
 # ---------------------------------------------------------------------------
-# A2A communication backend for DCP decode (alternative to AG+RS above): exchange
-# per-head partial outputs + LSEs across DCP ranks, then combine locally with the
-# Triton LSE kernel. fi_a2a delegates the exchange to FlashInfer MNNVL (#2951).
+# A2A communication backend for DCP decode (alternative to AG+RS above).
+# After local attention produces per-head partial outputs + LSEs over a local
+# KV shard, A2A exchanges head partials across DCP ranks then combines them
+# locally with the Triton LSE kernel (kernels.dcp_lse_combine_triton). fi_a2a
+# delegates the exchange to FlashInfer's MNNVL kernel (flashinfer #2951).
 # ---------------------------------------------------------------------------
 
 # Per-process singleton: MNNVL workspace + this rank's cp position. Populated
@@ -432,6 +566,7 @@ def init_fi_a2a_workspace(cp_group: "GroupCoordinator") -> None:
     # REQUIRED barrier before the first alltoall: every rank must finish init,
     # else a rank writes a peer's FIFO before it is ready -> deadlock.
     dist.barrier(group=cp_group.device_group)
+    # cp_size not stored: dcp_a2a_lse_reduce recomputes N from cp_group at call time.
     _FI_A2A_STATE = {
         "workspace": workspace,
         "cp_rank": cp_rank,
@@ -445,18 +580,21 @@ def dcp_a2a_lse_reduce(
     is_lse_base_on_e: bool = True,
     cuda_graph_buffers: Optional[dict] = None,
     comm_backend: str = "a2a",
+    return_lse: bool = False,
 ) -> torch.Tensor:
     """A2A DCP reduce: all-to-all exchange of head partials, then local Triton
     combine. Output + fp32 LSE are packed into ONE all_to_all (LSE reinterpreted
     as output-dtype columns along D) -> 1 NCCL call/layer instead of 2.
     is_lse_base_on_e: True=base-e (FlashAttention), False=base-2 (FlashInfer-MLA).
+    Returns [B, H_local, D], or ``(out, lse[B, H_local])`` when ``return_lse=True``
+    (the verify-DCP cascade needs the merged-prefix LSE to combine with the draft pass).
     """
     if cp_group.world_size == 1:
-        return cp_attn_out
+        return (cp_attn_out, cp_attn_lse) if return_lse else cp_attn_out
 
     if comm_backend == "fi_a2a":
         return _dcp_fi_a2a_lse_reduce(
-            cp_attn_out, cp_attn_lse, cp_group, is_lse_base_on_e
+            cp_attn_out, cp_attn_lse, cp_group, is_lse_base_on_e, return_lse=return_lse
         )
 
     N = cp_group.world_size
@@ -529,10 +667,79 @@ def dcp_a2a_lse_reduce(
         )
         recv_lse = recv_lse_stg
 
-    combined, _ = dcp_lse_combine_triton(
-        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e
+    combined, combined_lse = dcp_lse_combine_triton(
+        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e, return_lse=return_lse
     )
-    return combined
+    return (combined, combined_lse) if return_lse else combined
+
+
+# ---------------------------------------------------------------------------
+# Pre-packed a2a entry points (verify-DCP fast path). The send buffer is
+# built by the fused kernels.dcp_mask_pack_triton (mask + pack in one kernel),
+# so these skip dcp_a2a_lse_reduce's own pack. The exchange and the unpack+
+# combine are split so the caller can run the exchange on a side stream and
+# overlap it with independent compute (pass-2 of the verify cascade).
+# dcp_a2a_lse_reduce itself is untouched — the decode path still uses it.
+# ---------------------------------------------------------------------------
+
+
+def dcp_a2a_exchange_packed(
+    send_combined: torch.Tensor,
+    recv_combined: torch.Tensor,
+    cp_group: "GroupCoordinator",
+) -> None:
+    """Cross-rank exchange of a PRE-PACKED [N, B, H_per_rank, D+lpd] buffer.
+
+    Byte-level (uint8) all_to_all for dtype-agnostic transport, identical to
+    the exchange inside dcp_a2a_lse_reduce. Runs on the CURRENT stream — the
+    caller owns any side-stream fork/join and the buffers' lifetimes.
+    """
+    cp_group.all_to_all_single(
+        recv_combined.reshape(-1).view(torch.uint8),
+        send_combined.reshape(-1).view(torch.uint8),
+    )
+
+
+def dcp_unpack_lse_combine(
+    recv_combined: torch.Tensor,
+    D: int,
+    is_lse_base_on_e: bool = True,
+    return_lse: bool = False,
+):
+    """Local LSE combine of a recv buffer in the packed a2a layout.
+
+    Zero-copy unpack: the output partials are the [:D] slice and the fp32 LSE
+    is read through a strided fp32 alias of the [D:] tail (the Triton combine
+    kernel handles both strides), replacing the old staging-copy unpack with
+    no extra kernel. Bit-identical bytes reach the combine either way.
+
+    Returns (out [B, H_per_rank, D], lse [B, H_per_rank] or None).
+    """
+    out_dtype = recv_combined.dtype
+    recv_output = recv_combined[:, :, :, :D]
+    # 4-byte alignment of the LSE slots is guaranteed by dcp_mask_pack_triton
+    # (it asserts at pack time); the fp32 alias below relies on it.
+    lse_f32_idx = (D * out_dtype.itemsize) // 4
+    recv_lse = recv_combined.view(torch.float32)[:, :, :, lse_f32_idx]
+    return dcp_lse_combine_triton(
+        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e, return_lse=return_lse
+    )
+
+
+def dcp_a2a_lse_reduce_prepacked(
+    send_combined: torch.Tensor,
+    D: int,
+    cp_group: "GroupCoordinator",
+    is_lse_base_on_e: bool = True,
+    return_lse: bool = False,
+):
+    """Synchronous pre-packed sibling of dcp_a2a_lse_reduce: exchange + local
+    combine, skipping the pack (already fused into dcp_mask_pack_triton)."""
+    recv_combined = torch.empty_like(send_combined)
+    dcp_a2a_exchange_packed(send_combined, recv_combined, cp_group)
+    return dcp_unpack_lse_combine(
+        recv_combined, D, is_lse_base_on_e=is_lse_base_on_e, return_lse=return_lse
+    )
 
 
 def _dcp_fi_a2a_lse_reduce(
@@ -540,6 +747,7 @@ def _dcp_fi_a2a_lse_reduce(
     cp_attn_lse: torch.Tensor,
     cp_group: "GroupCoordinator",
     is_lse_base_on_e: bool = True,
+    return_lse: bool = False,
 ) -> torch.Tensor:
     """fi_a2a: delegate only the cross-rank exchange to FlashInfer's MNNVL kernel,
     then reuse the local Triton LSE combine. FlashInfer takes output + LSE as
@@ -559,8 +767,9 @@ def _dcp_fi_a2a_lse_reduce(
     assert H % N == 0, f"num_heads ({H}) must be divisible by dcp_size ({N})"
     H_per_rank = H // N
 
-    # FlashInfer sends partial_o[..., peer, :] to `peer`; head h -> peer h//H_per_rank,
-    # so the peer axis is the outer head split: [B,N,H_pr,D] -> [B,H_pr,N,D].
+    # partial_o: FlashInfer sends partial_o[..., peer, :] to `peer`. Head h maps
+    # to (rank=h//H_per_rank, local_head=h%H_per_rank), so the peer axis is the
+    # outer head split. [B, N, H_per_rank, D] -> [B, H_per_rank, N, D].
     partial_o = cp_attn_out.view(B, N, H_per_rank, D).permute(0, 2, 1, 3).contiguous()
     # softmax_stats: fp32 [B, H_per_rank, N, S=2] (FI requires S>=2 & even);
     # carry the LSE in lane 0, lane 1 is ignored by the combine.
@@ -578,11 +787,12 @@ def _dcp_fi_a2a_lse_reduce(
         N,
     )
 
-    # o_out[b,hpr,src] = rank src's partial for local head hpr -> combine layout.
+    # o_out[b, hpr, src, :] = rank `src`'s partial for this rank's local head
+    # hpr -> reshape to the combine kernel's [N, B, H_local, D] / [N, B, H_local].
     recv_output = o_out.permute(2, 0, 1, 3).contiguous()  # [N, B, H_per_rank, D]
     recv_lse = stats_out[..., 0].permute(2, 0, 1).contiguous()  # [N, B, H_per_rank]
 
-    combined, _ = dcp_lse_combine_triton(
-        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e
+    combined, combined_lse = dcp_lse_combine_triton(
+        recv_output, recv_lse, is_lse_base_on_e=is_lse_base_on_e, return_lse=return_lse
     )
-    return combined
+    return (combined, combined_lse) if return_lse else combined

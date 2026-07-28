@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -195,17 +196,30 @@ def prepare_for_draft_extend(
         forward_batch
     )
     if not batch.forward_mode.is_idle() and not can_cuda_graph:
-        draft_model_runner.attn_backend.init_forward_metadata(forward_batch)
-        # Planned pre-pad; do NOT opt into post-pad re-plan. DSA's indexer
-        # cannot rebuild its deep_gemm schedule_meta on a DP-padded batch
-        # (the `_batch_size == batch_size` assertion, see #27091); the
-        # marked pre-pad metadata is used as-is, matching the proven
-        # skip_attn_backend_init=True behavior.
-        # On NPU with --disable-cuda-graph, block_table shape won't match
-        # after prepare_mlp_sync_batch padding; defer re-init to
-        # forward_extend (post-pad) instead.
-        if not is_npu() or can_cuda_graph:
-            forward_batch.mark_forward_metadata_ready()
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.dcp import draft_forward_guard
+
+        # Draft-side metadata must be built under the same DCP-disabled state
+        # as the guarded forward that consumes it. DRAFT_EXTEND_V2 metadata
+        # has no DCP branch today; this pins the contract so a future
+        # extend-mode DCP branch cannot recreate the chain-decode bug here.
+        extend_metadata_guard = (
+            draft_forward_guard(True)
+            if envs.SGLANG_DCP_DRAFT_CHAIN_GUARD.get()
+            else contextlib.nullcontext()
+        )
+        with extend_metadata_guard:
+            draft_model_runner.attn_backend.init_forward_metadata(forward_batch)
+            # Planned pre-pad; do NOT opt into post-pad re-plan. DSA's indexer
+            # cannot rebuild its deep_gemm schedule_meta on a DP-padded batch
+            # (the `_batch_size == batch_size` assertion, see #27091); the
+            # marked pre-pad metadata is used as-is, matching the proven
+            # skip_attn_backend_init=True behavior.
+            # On NPU with --disable-cuda-graph, block_table shape won't match
+            # after prepare_mlp_sync_batch padding; defer re-init to
+            # forward_extend (post-pad) instead.
+            if not is_npu() or can_cuda_graph:
+                forward_batch.mark_forward_metadata_ready()
     return forward_batch
 
 
@@ -490,6 +504,15 @@ def run_eagle_verify(
 
     # Batch 1: Target verify
     # Prepare for target verify in a separate stream
+    if plan_stream:
+        # The plan-stream kernels below read fwd-stream products: draft_token
+        # (torch.cat written during draft()), this-iteration seq_lens (relay
+        # gather on the schedule stream, which fwd already waited on), and
+        # the draft req_to_token writes. Without this wait the plan stream
+        # runs immediately (it is otherwise idle) and reads unwritten
+        # memory -> negative input_ids / garbage out_cache_loc -> async IMA.
+        # Same contract as DFlashDraftInputV2.prepare_for_decode.
+        plan_stream.wait_stream(fwd_stream)
     with plan_stream_ctx:
         verify_forward_batch, can_run_cuda_graph = eagle_prepare_for_verify(
             verify_input,

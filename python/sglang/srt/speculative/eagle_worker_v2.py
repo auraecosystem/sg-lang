@@ -400,9 +400,19 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"num_tokens_per_req={self.topk}, bs={capture_bs}, "
                 f"avail mem={before_mem:.2f} GB",
             )
-            self.cuda_graph_runner = Device2DraftCudaGraphRunner[
-                self.target_worker.device
-            ](self)
+            from sglang.srt.layers.dcp import draft_forward_guard
+
+            # Draft graphs must be CAPTURED under the same DCP-disabled state
+            # they will REPLAY under (draft forwards run inside
+            # draft_forward_guard): a capture with dcp_enabled()==True bakes
+            # DCP-branch metadata/block-tables into the graph while replay-prep
+            # takes the non-DCP branch -> capture/replay divergence -> IMA
+            # (graph x DCP x EAGLE-family only; DFlash's non-MLA draft has no
+            # DCP branches).
+            with draft_forward_guard(True):
+                self.cuda_graph_runner = Device2DraftCudaGraphRunner[
+                    self.target_worker.device
+                ](self)
             after_mem = get_available_gpu_memory(self.device, self.gpu_id)
             log_info_on_rank0(
                 logger,
@@ -483,9 +493,13 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 f"num_tokens_per_req={self.speculative_num_draft_tokens}, "
                 f"bs={capture_bs}, avail mem={before_mem:.2f} GB",
             )
-            self.cuda_graph_runner_for_draft_extend = Device2ExtendCudaGraphRunner[
-                self.target_worker.device
-            ](self)
+            from sglang.srt.layers.dcp import draft_forward_guard
+
+            # Same capture/replay DCP-state contract as the decode graph above.
+            with draft_forward_guard(True):
+                self.cuda_graph_runner_for_draft_extend = Device2ExtendCudaGraphRunner[
+                    self.target_worker.device
+                ](self)
             # draft_extend is the step's last shared-buffer-reading phase; its
             # read-done event is what the scheduler's WAR barrier waits on.
             after_mem = get_available_gpu_memory(self.device, self.gpu_id)
@@ -526,7 +540,23 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             else contextlib.nullcontext()
         )
 
-        with canary_outside_ctx:
+        from sglang.srt.layers.dcp import draft_forward_guard
+
+        # The chain path runs OUTSIDE ModelRunner.forward, so it never saw the
+        # runner's draft_forward_guard: with DCP on, the multi-step backend's
+        # decode-mode DCP branches (metadata init here in eager; replay-prep
+        # inside execute() for graphs) built dcp-granular metadata against the
+        # draft's UNSHARDED replicated pool, and the guarded forward then
+        # consumed it — every chain token after the first degenerated (the
+        # EAGLE3 accept-length deficit under DCP). Guard the whole draft run;
+        # runner.forward nests the same override, which is save/restore and
+        # therefore a no-op inside this scope.
+        draft_guard_ctx = (
+            draft_forward_guard(True)
+            if envs.SGLANG_DCP_DRAFT_CHAIN_GUARD.get()
+            else contextlib.nullcontext()
+        )
+        with canary_outside_ctx, draft_guard_ctx:
             # Run draft
             if can_cuda_graph:
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
@@ -896,6 +926,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         next_token_ids = batch_result.next_token_ids.to(torch.int64)
 
         # Prepare for draft extend in a separate stream
+        if self.plan_stream:
+            # Sibling of the verify-prepare wait above: this plan work reads
+            # batch.seq_lens and predict from the fwd stream.
+            self.plan_stream.wait_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
+        if self.plan_stream:
+            # Sibling of the verify-prepare wait in run_eagle_verify: this plan
+            # work reads batch.seq_lens and predict from the fwd stream.
+            self.plan_stream.wait_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
         with self.plan_stream_ctx:
             forward_batch = prepare_for_draft_extend(
                 draft_extend_input,
@@ -936,7 +978,18 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             if (c := self.draft_runner.canary_manager) is not None
             else contextlib.nullcontext()
         )
-        with canary_ctx:
+        from sglang.srt.layers.dcp import draft_forward_guard
+
+        # Same out-of-runner contract as draft(): the extend-graph replay-prep
+        # must run under the DCP-disabled state it was captured under (the
+        # capture site is guarded). The eager branch's runner.forward nests
+        # the same override harmlessly.
+        extend_guard_ctx = (
+            draft_forward_guard(True)
+            if envs.SGLANG_DCP_DRAFT_CHAIN_GUARD.get()
+            else contextlib.nullcontext()
+        )
+        with canary_ctx, extend_guard_ctx:
             if can_cuda_graph:
                 draft_logits_output = self.cuda_graph_runner_for_draft_extend.execute(
                     forward_batch

@@ -193,6 +193,7 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     enable_show_time_cost,
     get_available_gpu_memory,
+    get_bool_env_var,
     is_host_cpu_arm64,
     is_npu,
     numa_utils,
@@ -215,6 +216,9 @@ from sglang.srt.utils.weight_checker import WeightChecker
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu_arm64 = is_host_cpu_arm64()
+# Emit per-forward nvtx step spans (step[<MODE> bs=N], draft:step[...]) for
+# nsys phase attribution (draft vs verify vs extend). Off-profile default: no-op.
+_NVTX_STEP_SPANS = get_bool_env_var("SGLANG_NVTX_STEP_SPANS")
 
 if _is_npu:
     from sglang.srt.hardware_backend.npu.utils import init_npu_backend
@@ -263,8 +267,12 @@ class ModelRunner:
         self.memory_pool_config = memory_pool_config
         self.device = server_args.device
         self.gpu_id = gpu_id
-        self.dcp_size = server_args.dcp_size
-        self.dcp_rank = ps.tp_rank % self.dcp_size
+        # DCP shards only the TARGET's KV; the draft model (small, its own pool)
+        # must stay unsharded (dcp_size=1) so its KV pool is not scaled/strided.
+        # (Attention-level DCP keys off the global DCP group; the DFlash draft is
+        # non-MLA so it never enters the MLA DCP path.)
+        self.dcp_size = 1 if is_draft_worker else server_args.dcp_size
+        self.dcp_rank = 0 if is_draft_worker else (ps.tp_rank % self.dcp_size)
         self.ps = ps
         self.model_config = model_config
         self.dist_port = nccl_port
@@ -1345,6 +1353,8 @@ class ModelRunner:
 
         self.forward_pass_id += 1
 
+        from sglang.srt.layers.dcp import draft_forward_guard
+
         # Try msprob debugger
         if self.msprobe_debugger is not None:
             rank_id = (
@@ -1355,7 +1365,12 @@ class ModelRunner:
             self.msprobe_debugger.start(model=self.model, rank_id=rank_id)
 
         # Step span
-        step_span_ctx = profile_range(build_step_span_name(forward_batch))
+        step_span_name = build_step_span_name(forward_batch)
+        if self.is_draft_worker:
+            # Disambiguate draft-runner forwards (DFlash drafts also run in
+            # TARGET_VERIFY mode) for nsys phase attribution.
+            step_span_name = "draft:" + step_span_name
+        step_span_ctx = profile_range(step_span_name, nvtx_enabled=_NVTX_STEP_SPANS)
 
         canary_ctx = (
             context_tuple(
@@ -1372,6 +1387,9 @@ class ModelRunner:
         with (
             canary_ctx,
             step_span_ctx,
+            # Draft forwards run unsharded (dcp_size=1): disable DCP for their
+            # duration so the draft's (MLA) attention + KV write stay full.
+            draft_forward_guard(self.is_draft_worker),
             get_global_expert_distribution_recorder().with_forward_pass(
                 self.forward_pass_id,
                 forward_batch,
