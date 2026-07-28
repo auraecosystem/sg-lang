@@ -32,6 +32,11 @@ from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
+# MXFP4 group (block) size — fixed at 32 by the FP4 npu_quant_matmul kernel.
+# Same value as linear_method_npu.py:MXFP4_BLOCK_SIZE; duplicated here as a plain
+# int so this device-agnostic config never imports the NPU-only linear module.
+MXFP4_W4A8_GROUP_SIZE = 32
+
 
 class Mxfp4W4A8Config(QuantizationConfig):
     """MXFP4 W4A8 online quantization config; dispatches per device.
@@ -99,6 +104,21 @@ class Mxfp4W4A8Config(QuantizationConfig):
                 fused_mapping=self.packed_modules_mapping,
             ):
                 return UnquantizedLinearMethod()
+            # FP4 (A8W4) npu_quant_matmul requires the reduction dim K to be a
+            # multiple of the MXFP4 group size (32) — it has no partial-last-block
+            # support (unlike MXFP8's A8W8 kernel, which pads ceil(K/32) scales).
+            # Layers whose input dim isn't 32-aligned (e.g. Qwen3.5 vision MLP
+            # linear_fc2 with K=4304) fall back to BF16, mirroring how
+            # msmodelslim / vllm-ascend leave such layers unquantized offline.
+            if layer.input_size % MXFP4_W4A8_GROUP_SIZE != 0:
+                logger.warning(
+                    "mxfp_w4a8: skipping %s (input_size=%d not a multiple of %d); "
+                    "falling back to unquantized BF16.",
+                    prefix,
+                    layer.input_size,
+                    MXFP4_W4A8_GROUP_SIZE,
+                )
+                return UnquantizedLinearMethod()
             if is_npu():
                 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
                     NPUMXFP4W4A8LinearMethod,
@@ -111,15 +131,24 @@ class Mxfp4W4A8Config(QuantizationConfig):
                 "kernel exists yet. Add a device branch here when one lands."
             )
         elif isinstance(layer, FusedMoE):
-            # MoE MXFP4 not yet implemented; fall back to unquantised
-            logger.warning(
-                "MXFP4 W4A8 quantization is not yet supported for FusedMoE layers "
-                "(prefix=%s). Falling back to unquantized MoE — MoE weights will "
-                "run in full precision (BF16/FP16).",
+            if is_layer_skipped(
                 prefix,
-            )
-            return UnquantizedFusedMoEMethod(
-                layer.use_triton_kernels, layer.use_flashinfer_trtllm_moe
+                self.ignored_layers,
+                fused_mapping=self.packed_modules_mapping,
+            ):
+                return UnquantizedFusedMoEMethod(
+                    layer.use_triton_kernels, layer.use_flashinfer_trtllm_moe
+                )
+            if is_npu():
+                from sglang.srt.hardware_backend.npu.quantization.online_moe_methods import (
+                    NPUMXFP4W4A8FusedMoEMethod,
+                )
+
+                return NPUMXFP4W4A8FusedMoEMethod(self)
+            raise NotImplementedError(
+                "mxfp_w4a8 (MXFP4 weights + MXFP8 activations, W4A8) FusedMoE is "
+                "currently only implemented for the Ascend NPU backend; no "
+                "CUDA/other-device kernel exists yet."
             )
         return None
 
