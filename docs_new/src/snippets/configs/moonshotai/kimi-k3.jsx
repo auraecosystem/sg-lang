@@ -1252,7 +1252,9 @@ export const config = {
       // flat past 32. Below concurrency ~8 the pipeline cannot fill and TEP16
       // leads instead (1947 vs 1227) — use `--tp-size 16 --ep-size 16` there.
       // That four-way comparison was measured aggregated at OSL 1; the shape
-      // itself is as-run in this PD role.
+      // itself is as-run in this PD role. Pairs with the Balanced and
+      // High-Throughput decode cells; the Low-Latency decode cell runs pp=2 and
+      // needs a PP2 x TP8 prefill instead.
       match: { hw: "gb200", pdMode: "prefill", strategy: "default" },
       nnodes: 4,
       verified: true,
@@ -1714,23 +1716,24 @@ export const config = {
       ],
     },
     {
-      // Best pp=1 shape at concurrency 8: 9.5 out tok/s/GPU @ 40.7 out tok/s/user,
-      // vs 9.3 @ 39.9 (DCP16) and 9.3 @ 39.7 (DCP16+EP16) — DCP buys batch
-      // headroom not used at this point.
-      // PP2 x TP8 is faster still (13.3 @ 57.7, +40%/+45%; overtaken at 128) but
-      // SGLang asserts `decode pp_size == prefill pp_size or 1`, so it forces a
-      // PP2 x TP8 prefill — the slowest prefill on GB200 (2919 vs 4550).
+      // PP2 x TP8 is the fastest decode shape below concurrency ~100:
+      // 13.3 out tok/s/GPU @ 57.7 out tok/s/user at concurrency 8, against
+      // 9.5 @ 40.7 (TP16), 9.3 @ 39.9 (DCP16) and 9.3 @ 39.7 (DCP16+EP16) —
+      // +40% throughput and +45% interactivity over the best pp=1 shape. It
+      // stays ahead through concurrency 64 and is overtaken by DCP16+EP16 at 128.
+      // Measured without --enable-symm-mem.
       match: { hw: "gb200", pdMode: "decode", strategy: "low-latency" },
       nnodes: 4,
       verified: true,
+      warn: "SGLang requires `decode pp_size == prefill pp_size or 1`, so this cell must be paired with a PP2 x TP8 prefill (`--tp-size 8 --pp-size 2`) rather than the PP16 x TP1 Prefill recipe. That prefill delivers 2919 prefill tok/s/GPU against PP16's 4550, which is the trade for the decode-side latency.",
       env: [
         "SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0",
       ],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
-        "--tp-size 16",
-        "--enable-symm-mem",
+        "--tp-size 8",
+        "--pp-size 2",
         "--mem-fraction-static 0.85",
         "--disaggregation-decode-extra-slots 16",
         "--reasoning-parser kimi_k3",
