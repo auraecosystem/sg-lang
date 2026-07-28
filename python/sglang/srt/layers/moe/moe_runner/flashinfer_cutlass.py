@@ -83,10 +83,14 @@ class FlashInferCutlassMxfp4MoeQuantInfo(MoeQuantInfo):
     w13_bias: Optional[torch.Tensor] = None  # bf16 [E, 2*N]
     w2_bias: Optional[torch.Tensor] = None  # bf16 [E, K]
 
-    # Optional per-expert SwiGLU overrides, fp32 [E].
+    # Optional per-expert activation overrides, fp32 [E].
+    # SwiGLU uses swiglu_alpha/beta/limit. Kimi-K3 SiTU uses
+    # ActivationType.Swiglu with explicit situ_beta/situ_linear_beta.
     swiglu_alpha: Optional[torch.Tensor] = None
     swiglu_beta: Optional[torch.Tensor] = None
     swiglu_limit: Optional[torch.Tensor] = None
+    situ_beta: Optional[torch.Tensor] = None
+    situ_linear_beta: Optional[torch.Tensor] = None
 
     # TP/EP topology (forwarded to the FlashInfer kernel)
     moe_tp_size: int = 1
@@ -364,6 +368,19 @@ def fused_experts_none_to_flashinfer_mxfp4(
     with use_symmetric_memory(get_tp_group(), disabled=not is_allocation_symmetric()):
         out = torch.empty(x.shape[0], out_hidden, dtype=output_dtype, device=x.device)
 
+    activation_type = ActivationType.Swiglu
+    if runner_config.activation == "situ":
+        if quant_info.situ_beta is None or quant_info.situ_linear_beta is None:
+            raise RuntimeError(
+                "Kimi-K3 SiTU on SM90 flashinfer_mxfp4 requires "
+                "situ_beta and situ_linear_beta tensors."
+            )
+    elif runner_config.activation != "silu":
+        raise RuntimeError(
+            "flashinfer_mxfp4 CUTLASS MXFP4 supports only silu/swiglu or "
+            f"situ activations, got {runner_config.activation!r}."
+        )
+
     flashinfer_cutlass_fused_moe(
         input=x,
         token_selected_experts=topk_ids.to(torch.int32),
@@ -378,13 +395,15 @@ def fused_experts_none_to_flashinfer_mxfp4(
         swiglu_alpha=quant_info.swiglu_alpha,
         swiglu_beta=quant_info.swiglu_beta,
         swiglu_limit=quant_info.swiglu_limit,
+        situ_beta=quant_info.situ_beta,
+        situ_linear_beta=quant_info.situ_linear_beta,
         tp_size=quant_info.moe_tp_size,
         tp_rank=quant_info.moe_tp_rank,
         ep_size=quant_info.moe_ep_size,
         ep_rank=quant_info.moe_ep_rank,
         use_w4_group_scaling=not use_mxfp8_act_scaling,
         use_mxfp8_act_scaling=use_mxfp8_act_scaling,
-        activation_type=ActivationType.Swiglu,
+        activation_type=activation_type,
         tune_max_num_tokens=next_power_of_2(x.shape[0]),
         output=out,
     )
