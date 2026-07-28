@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 try:
     from aiter import (
+        flash_attn_varlen_fp8_pertensor_func,
         flash_attn_varlen_func,
         get_mla_metadata_info_v1,
         get_mla_metadata_v1,
@@ -91,6 +92,20 @@ _use_fp8_prefill_attn = (
 # fake non-ps, intra_batch_mode needs to be True for non-ps-mode
 fast_mode = False
 intra_batch_mode = True if _use_mla_ps_kernel else False
+
+
+def _quant_fp8_pertensor(x, num_heads, head_dim):
+    """Dynamic per-tensor fp8 quantization for the hd256 prefill fast-path.
+
+    Scales amax to fp8's max so the full range is used, and returns the descale
+    so the kernel can recover true magnitudes (real = quantized * descale). Used
+    for a bf16 KV cache, where no calibrated k/v scales are available.
+    """
+    fp8_max = torch.finfo(fp8_dtype).max
+    x = x.contiguous().view(-1, num_heads, head_dim)
+    scale = (x.abs().amax().to(torch.float32) / fp8_max).clamp(min=1e-12)
+    x_f8 = (x / scale).to(fp8_dtype)
+    return x_f8, scale.view(1)
 
 
 class WrapperDispatch(Enum):
@@ -2320,6 +2335,185 @@ class AiterAttnBackend(AttentionBackend):
             window_size = (-1, -1)
             if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
                 window_size = (layer.sliding_window_size, -1)
+
+            # FMHA fp8 per-tensor hd256 ASM prefill fast-path (ROCm/aiter PR
+            # #3732), ahead of the slow Triton / CK mha_batch_prefill_func path.
+            # Scoped to Qwen3.5 (head_dim 256) on gfx950. When opted in, route
+            # pure prefill (no cached prefix, no sliding window, no sink, no soft
+            # cap) through aiter's hand-written fmha_v3_varlen_fwd. q/k/v are
+            # quantized to fp8 with per-tensor descales (amax / fp8_max) so the
+            # kernel can recover true magnitudes.
+            #
+            # NOTE: aiter's is_fmha_v3_fp8 ASM also covers fp8 hd128 on
+            # gfx950/gfx942, but that targets *other* models and is deferred to
+            # the follow-up PR (see the commented bf16 fast-paths below). For
+            # this PR the gate stays hd256/gfx950 only. The follow-up would
+            # generalize the arch/head-dim check, e.g.:
+            #     and layer.qk_head_dim == layer.v_head_dim
+            #     and (
+            #         (layer.qk_head_dim == 256 and is_gfx95_supported())
+            #         or (
+            #             layer.qk_head_dim == 128
+            #             and (is_gfx95_supported() or is_gfx942_supported())
+            #         )
+            #     )
+            use_fp8_asm = (
+                get_bool_env_var("SGLANG_AITER_FMHA_FP8_ASM", "False")
+                and is_gfx95_supported()
+                and forward_batch.forward_mode.is_extend()
+                and forward_batch.extend_prefix_lens_cpu is not None
+                and not any(forward_batch.extend_prefix_lens_cpu)
+                and window_size == (-1, -1)
+                and sinks is None
+                and self.logits_soft_cap == 0.0
+                and layer.qk_head_dim == 256
+                and layer.v_head_dim == 256
+            )
+
+            if use_fp8_asm:
+                cu_seqlens_q = self.qo_indptr[:bs0]
+                max_q_len = self.forward_metadata.max_q_len
+
+                if self.kv_cache_dtype == fp8_dtype:
+                    # fp8 KV cache: reuse the model's calibrated per-tensor scales
+                    # (k_descale/v_descale) and only pay the contiguous cast, no
+                    # amax reduction. q reuses the k scale (matches #28482).
+                    q_scale = (
+                        layer.k_scale if layer.k_scale is not None else self.k_scale
+                    )
+                    q_f8 = (
+                        q.contiguous()
+                        .view(-1, layer.tp_q_head_num, layer.head_dim)
+                        .to(fp8_dtype)
+                    )
+                    k_f8 = (
+                        k.contiguous()
+                        .view(-1, layer.tp_k_head_num, layer.head_dim)
+                        .to(fp8_dtype)
+                    )
+                    v_f8 = (
+                        v.contiguous()
+                        .view(-1, layer.tp_v_head_num, layer.head_dim)
+                        .to(fp8_dtype)
+                    )
+                    k_scale = k_descale
+                    v_scale = v_descale
+                else:
+                    # bf16 KV cache: no calibrated scales exist, so quantize
+                    # dynamically with per-tensor amax scaling.
+                    q_f8, q_scale = _quant_fp8_pertensor(
+                        q, layer.tp_q_head_num, layer.head_dim
+                    )
+                    k_f8, k_scale = _quant_fp8_pertensor(
+                        k, layer.tp_k_head_num, layer.head_dim
+                    )
+                    v_f8, v_scale = _quant_fp8_pertensor(
+                        v, layer.tp_v_head_num, layer.head_dim
+                    )
+
+                o = flash_attn_varlen_fp8_pertensor_func(
+                    q_f8,
+                    k_f8,
+                    v_f8,
+                    q_scale,
+                    k_scale,
+                    v_scale,
+                    cu_seqlens_q,
+                    cu_seqlens_q,
+                    max_q_len,
+                    max_q_len,
+                    causal=True,
+                    softmax_scale=layer.scaling,
+                )
+                if o.dtype != self.input_dtype:
+                    o = o.to(self.input_dtype)
+                return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+
+            # ================================================================
+            # DEFERRED TO A FOLLOW-UP PR — intentionally disabled here.
+            #
+            # This PR is scoped to the Qwen3.5 (head_dim 256) prefill
+            # optimization, handled by `use_fp8_asm` above. The bf16 ASM
+            # prefill fast-paths below (bf16 hd128 on gfx950/gfx942/gfx1250,
+            # and the gfx1250 hd64 sink case) target *other* models / head
+            # dims and are a separate optimization. Bundling them here would
+            # solve two problems in one PR, so they are left commented out to
+            # discuss scope and coverage with the reviewer before splitting
+            # them into their own PR. See aiter's `_flash_attn_varlen_forward`
+            # for the per-arch / per-hdim ASM dispatch contract.
+            #
+            # # bf16 hd128 ASM prefill fast-path (ahead of mha_batch_prefill_func).
+            # # gfx950/gfx942 route to fmha_v3_varlen_fwd; gfx1250 routes to
+            # # fmha_fwd_with_sink_varlen_asm. The gfx1250 D128 ASM binaries ignore
+            # # the sink buffer, so they are only eligible when sinks is None
+            # # (matches aiter's per-hdim sink contract in _flash_attn_varlen_forward).
+            # use_hd128_asm = (
+            #     (
+            #         is_gfx95_supported()
+            #         or is_gfx942_supported()
+            #         or (is_gfx1250_supported() and sinks is None)
+            #     )
+            #     and forward_batch.forward_mode.is_extend()
+            #     and forward_batch.extend_prefix_lens_cpu is not None
+            #     and not any(forward_batch.extend_prefix_lens_cpu)
+            #     and window_size == (-1, -1)
+            #     and layer.qk_head_dim == 128
+            #     and layer.v_head_dim == 128
+            # )
+            # if use_hd128_asm:
+            #     cu_seqlens_q = self.qo_indptr[:bs0]
+            #     max_q_len = self.forward_metadata.max_q_len
+            #     o = flash_attn_varlen_func(
+            #         q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+            #         k.contiguous().view(-1, layer.tp_k_head_num, layer.head_dim),
+            #         v.contiguous().view(-1, layer.tp_v_head_num, layer.head_dim),
+            #         cu_seqlens_q,
+            #         cu_seqlens_q,
+            #         max_q_len,
+            #         max_q_len,
+            #         softmax_scale=layer.scaling,
+            #         logits_soft_cap=self.logits_soft_cap,
+            #         causal=True,
+            #         sink_ptr=sinks,
+            #     )
+            #     if o.dtype != self.input_dtype:
+            #         o = o.to(self.input_dtype)
+            #     return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+            #
+            # # gfx1250 bf16 hd64 sink ASM prefill fast-path. The D64 ASM binaries
+            # # compile ENABLE_SINK=1 and always dereference the sink buffer, so this
+            # # path only applies when an attention sink is present (sinks is not
+            # # None) — mirrors aiter's per-hdim (D64 -> sink required) contract.
+            # use_hd64_sink_asm = (
+            #     is_gfx1250_supported()
+            #     and sinks is not None
+            #     and forward_batch.forward_mode.is_extend()
+            #     and forward_batch.extend_prefix_lens_cpu is not None
+            #     and not any(forward_batch.extend_prefix_lens_cpu)
+            #     and window_size == (-1, -1)
+            #     and layer.qk_head_dim == 64
+            #     and layer.v_head_dim == 64
+            # )
+            # if use_hd64_sink_asm:
+            #     cu_seqlens_q = self.qo_indptr[:bs0]
+            #     max_q_len = self.forward_metadata.max_q_len
+            #     o = flash_attn_varlen_func(
+            #         q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+            #         k.contiguous().view(-1, layer.tp_k_head_num, layer.head_dim),
+            #         v.contiguous().view(-1, layer.tp_v_head_num, layer.head_dim),
+            #         cu_seqlens_q,
+            #         cu_seqlens_q,
+            #         max_q_len,
+            #         max_q_len,
+            #         softmax_scale=layer.scaling,
+            #         logits_soft_cap=self.logits_soft_cap,
+            #         causal=True,
+            #         sink_ptr=sinks,
+            #     )
+            #     if o.dtype != self.input_dtype:
+            #         o = o.to(self.input_dtype)
+            #     return o.view(-1, layer.tp_q_head_num * layer.head_dim)
+            # ================================================================
 
             if self.kv_cache_is_vectorized_5d:
                 return forward_extend_vectorized_5d(
