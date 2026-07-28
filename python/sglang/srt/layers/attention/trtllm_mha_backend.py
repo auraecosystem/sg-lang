@@ -291,9 +291,8 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if self._swa_kv_pool is not None:
             _, is_swa = self._swa_kv_pool.layers_mapping[layer.layer_id]
             if is_swa:
-                return self._swa_kv_pool.translate_loc_from_full_to_swa(
-                    forward_batch.out_cache_loc
-                )
+                assert self.forward_metadata.swa_out_cache_loc is not None
+                return self.forward_metadata.swa_out_cache_loc
         return forward_batch.out_cache_loc
 
     def _bind_swa_page_table(
@@ -572,7 +571,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             )
             self.draft_extend_metadata[bs] = metadata
 
-        # Bind the SWA write-target buffer slice (refilled by in-graph metadata).
+        # Bind the SWA write-target buffer slice (refilled by the fused metadata kernel).
         if self.use_sliding_window_kv_pool:
             metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[:num_tokens]
 
@@ -598,7 +597,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         spec_info: Optional[SpecInput],
         out_cache_loc: Optional[torch.Tensor] = None,
     ):
-        """Shared capture+replay body for the cuda-graph init path.
+        """Shared capture+replay-preparation body for the cuda-graph init path.
 
         One fused triton kernel (update_trtllm_mha_graph_metadata) rebuilds
         cache_seqlens, cu_seqlens_k/q, the page table(s), and swa_out_cache_loc.
@@ -611,7 +610,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         bounds the actual KV reads by the on-device ``cache_seqlens``, so no
         runtime host max / seq_lens_cpu D2H sync is needed.
 
-        Public entry: :py:meth:`init_forward_metadata_in_graph`.
+        Public entry: :py:meth:`init_forward_metadata_out_graph`.
         """
         seq_lens = seq_lens[:bs]
         req_pool_indices = req_pool_indices[:bs]
@@ -638,15 +637,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 # Ragged verify: the per-request k-extension is not a
                 # uniform scalar seqlen_offset, so the fused kernel cannot
                 # rebuild this metadata. It is written eagerly on every
-                # capture/replay-prep in init_forward_metadata_out_graph;
-                # record nothing here.
+                # capture/replay-prep in init_forward_metadata_out_graph.
                 return
             seqlen_offset = metadata.max_seq_len_q
         elif forward_mode.is_draft_extend_v2():
             metadata = self.draft_extend_metadata[bs]
             # Static per-request query width, fixed by the captured graph shape.
-            # Do not inspect replay-time tensors here; this body is recorded into
-            # the CUDA graph.
+            # Do not inspect dynamic accept-token tensors during replay preparation.
             num_tokens_per_req = metadata.max_seq_len_q
             cu_seqlens_q = metadata.cu_seqlens_q
             q_stride = num_tokens_per_req
@@ -777,6 +774,15 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 f"Invalid forward mode: {forward_mode=} for CUDA Graph replay."
             )
 
+        self._apply_cuda_graph_metadata(
+            bs=bs,
+            req_pool_indices=forward_batch.req_pool_indices,
+            seq_lens=forward_batch.seq_lens,
+            forward_mode=forward_mode,
+            spec_info=spec_info,
+            out_cache_loc=forward_batch.out_cache_loc,
+        )
+
     def _assert_ragged_verify_supported(self) -> None:
         if self.is_xqa_impl:
             raise NotImplementedError(
@@ -795,9 +801,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         """Eagerly rebuild the target-verify graph metadata for ragged verify.
 
         The per-request verify lengths make the k-extension non-uniform, which
-        the fused in-graph kernel cannot express (scalar ``seqlen_offset``
-        only), so this runs out-of-graph on every capture/replay-prep and
-        ``_apply_cuda_graph_metadata`` records nothing for ragged batches.
+        the fused metadata kernel cannot express (scalar ``seqlen_offset``
+        only), so this runs on every capture/replay-prep and
+        ``_apply_cuda_graph_metadata`` returns without rebuilding ragged batches.
         """
         seq_lens = forward_batch.seq_lens[:bs]
         req_pool_indices = forward_batch.req_pool_indices[:bs]
@@ -813,7 +819,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         self._fill_page_table_device(
             metadata, req_pool_indices, metadata.cache_seqlens_int32
         )
-        # The fused in-graph kernel also skips ragged batches, so refill the
+        # The fused metadata kernel also skips ragged batches, so refill the
         # SWA write-target buffer here (out_cache_loc -> SWA locs).
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
             n = forward_batch.out_cache_loc.shape[0]
@@ -823,16 +829,6 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     forward_batch.out_cache_loc
                 )
             )
-
-    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
-        self._apply_cuda_graph_metadata(
-            bs=forward_batch.batch_size,
-            req_pool_indices=forward_batch.req_pool_indices,
-            seq_lens=forward_batch.seq_lens,
-            forward_mode=forward_batch.forward_mode,
-            spec_info=forward_batch.spec_info,
-            out_cache_loc=forward_batch.out_cache_loc,
-        )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize the metadata for a forward pass."""
