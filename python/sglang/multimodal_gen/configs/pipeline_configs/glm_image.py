@@ -48,6 +48,18 @@ class GlmImagePipelineConfig(SpatialImagePipelineConfig):
         self.vae_scale_factor = self.vae_config.get_vae_scale_factor()
         self.image_processor = VaeImageProcessor(vae_scale_factor=self.vae_scale_factor)
 
+    def supports_dynamic_batching(self):
+        return True
+
+    def supports_dynamic_batching_for_server(self, server_args):
+        return server_args.srt_encoder_url is not None
+
+    def supports_native_grouped_requests(self):
+        return True
+
+    def incremental_grouped_stage_count(self):
+        return 1
+
     def get_freqs_cis(self, batch, device, rotary_emb, dtype):
         height = batch.height // self.vae_scale_factor
         width = batch.width // self.vae_scale_factor
