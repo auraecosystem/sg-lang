@@ -10,6 +10,7 @@ import torch
 from diffusers.image_processor import VaeImageProcessor
 from diffusers.utils.torch_utils import randn_tensor
 
+from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
@@ -142,6 +143,39 @@ def _seed_for_output(seed: Optional[Union[int, List[int]]], output_idx: int):
     return int(seed) + output_idx
 
 
+def _expand_prompts_and_seeds(batch: Req) -> tuple[list[str], list[int]]:
+    prompts = batch.prompt if isinstance(batch.prompt, list) else [batch.prompt]
+    num_outputs = _num_outputs_per_prompt(batch)
+    dynamic_seeds = (getattr(batch, "extra", None) or {}).get(
+        "dynamic_batch_seeds"
+    )
+
+    if dynamic_seeds is not None:
+        if len(dynamic_seeds) != len(prompts):
+            raise ValueError("dynamic_batch_seeds must contain one seed per prompt")
+        base_seeds = [int(seed) for seed in dynamic_seeds]
+    elif isinstance(batch.seed, list):
+        if len(prompts) != 1 or len(batch.seed) != num_outputs:
+            raise ValueError(
+                "seed list must contain one seed per output for a single prompt"
+            )
+        return [prompts[0]] * num_outputs, [int(seed) for seed in batch.seed]
+    else:
+        base_seed = int(batch.seed)
+        base_seeds = [
+            base_seed + prompt_index * num_outputs
+            for prompt_index in range(len(prompts))
+        ]
+
+    expanded_prompts = []
+    expanded_seeds = []
+    for prompt, base_seed in zip(prompts, base_seeds, strict=True):
+        for output_index in range(num_outputs):
+            expanded_prompts.append(prompt)
+            expanded_seeds.append(base_seed + output_index)
+    return expanded_prompts, expanded_seeds
+
+
 def _repeat_to_batch(tensor: Optional[torch.Tensor], batch_size: int):
     if tensor is None or tensor.shape[0] == batch_size:
         return tensor
@@ -222,6 +256,7 @@ class GlmImageAR(PipelineStage):
         server_args: ServerArgs,
         image: Optional[List[PIL.Image.Image]] = None,
         factor: int = 32,
+        seed: Optional[int] = None,
     ) -> Tuple[torch.Tensor, int, int]:
         """
         Generate prior tokens using the AR (vision_language_encoder) model.
@@ -285,6 +320,7 @@ class GlmImageAR(PipelineStage):
                     "temperature": 1.0,
                     "max_new_tokens": max_new_tokens,
                     "ignore_eos": True,
+                    "sampling_seed": seed,
                 },
             }
             try:
@@ -388,6 +424,159 @@ class GlmImageAR(PipelineStage):
 
         return prior_token_ids, prior_token_image_ids
 
+    def generate_prior_tokens_batch(
+        self,
+        prompts: list[str],
+        seeds: list[Optional[int]],
+        height: int,
+        width: int,
+        server_args: ServerArgs,
+        factor: int = 32,
+        device: Optional[torch.device] = None,
+    ) -> list[torch.Tensor]:
+        device = device or get_local_torch_device()
+        height = (height // factor) * factor
+        width = (width // factor) * factor
+
+        input_ids = []
+        image_data = []
+        sampling_params = []
+        generation_shapes = []
+        for prompt, seed in zip(prompts, seeds, strict=True):
+            messages = [
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": prompt}],
+                }
+            ]
+            inputs = self.processor.apply_chat_template(
+                messages,
+                tokenize=True,
+                target_h=height,
+                target_w=width,
+                return_dict=True,
+                return_tensors="pt",
+            ).to(device)
+            image_grid_thw = inputs.get("image_grid_thw")
+            max_new_tokens, large_image_offset, token_h, token_w = (
+                self._compute_generation_params(
+                    image_grid_thw=image_grid_thw,
+                    is_text_to_image=True,
+                )
+            )
+            input_ids.append(inputs["input_ids"][0].tolist())
+            image_data.append([{"image_grid_thw": image_grid_thw.tolist()}])
+            sampling_params.append(
+                {
+                    "temperature": 1.0,
+                    "max_new_tokens": max_new_tokens,
+                    "ignore_eos": True,
+                    "sampling_seed": seed,
+                }
+            )
+            generation_shapes.append((large_image_offset, token_h, token_w))
+
+        payload = {
+            "input_ids": input_ids,
+            "image_data": image_data,
+            "sampling_params": sampling_params,
+        }
+        try:
+            response = requests.post(
+                server_args.srt_encoder_url + "/generate",
+                json=payload,
+                timeout=(
+                    server_args.srt_encoder_connect_timeout,
+                    server_args.srt_encoder_timeout,
+                ),
+            )
+            response.raise_for_status()
+        except requests.RequestException as e:
+            logger.error(
+                "GLM-Image batched AR request to %s failed: %s",
+                server_args.srt_encoder_url,
+                e,
+            )
+            raise
+
+        data = response.json()
+        if not isinstance(data, list) or len(data) != len(prompts):
+            raise RuntimeError(
+                "GLM-Image AR batch returned an unexpected response: "
+                f"expected {len(prompts)} outputs, got "
+                f"{len(data) if isinstance(data, list) else type(data).__name__}."
+            )
+
+        prior_token_ids = []
+        for item, (large_image_offset, token_h, token_w) in zip(
+            data, generation_shapes, strict=True
+        ):
+            generated_ids = item.get("output_ids")
+            expected_output_len = large_image_offset + token_h * token_w
+            actual_output_len = 0 if generated_ids is None else len(generated_ids)
+            if actual_output_len < expected_output_len:
+                raise RuntimeError(
+                    "GLM-Image AR returned too few output_ids: "
+                    f"got {actual_output_len}, need at least {expected_output_len}."
+                )
+            prior_token_ids_d32 = torch.tensor(
+                generated_ids[
+                    large_image_offset : large_image_offset + token_h * token_w
+                ],
+                device=device,
+            )
+            prior_token_ids.append(
+                self._upsample_token_ids(prior_token_ids_d32, token_h, token_w)
+            )
+        return prior_token_ids
+
+    def run_grouped_requests(
+        self,
+        batches: list[Req],
+        server_args: ServerArgs,
+    ) -> list[Req]:
+        can_batch_ar = (
+            len(batches) > 1
+            and server_args.srt_encoder_url is not None
+            and all(
+                isinstance(batch.prompt, str)
+                and batch.image_path is None
+                and _num_outputs_per_prompt(batch) == 1
+                for batch in batches
+            )
+        )
+        if not can_batch_ar:
+            return super().run_grouped_requests(batches, server_args)
+
+        height = batches[0].height
+        width = batches[0].width
+        if any(batch.height != height or batch.width != width for batch in batches[1:]):
+            return super().run_grouped_requests(batches, server_args)
+
+        start_time = time.time()
+        prior_token_ids = self.generate_prior_tokens_batch(
+            prompts=[batch.prompt for batch in batches],
+            seeds=[_seed_for_output(batch.seed, 0) for batch in batches],
+            height=height,
+            width=width,
+            server_args=server_args,
+        )
+        duration = time.time() - start_time
+        logger.info(
+            "generate_prior_tokens_batch time: %.3fs for %d requests",
+            duration,
+            len(batches),
+        )
+
+        device = get_local_torch_device()
+        stage_name = self._active_profile_stage_name()
+        for batch, prior_token_id in zip(batches, prior_token_ids, strict=True):
+            batch.prior_token_id = prior_token_id.to(device=device)
+            batch.prior_token_image_ids = None
+            if batch.metrics is not None:
+                batch.metrics.record_stage(stage_name, duration)
+        return batches
+
     @torch.no_grad()
     def forward(
         self,
@@ -451,6 +640,7 @@ class GlmImageAR(PipelineStage):
                             height=height,
                             width=width,
                             server_args=server_args,
+                            seed=output_seed,
                         )
                     )
             prior_token_ids.append(prior_token_id)
@@ -488,6 +678,10 @@ class GlmImageBeforeDenoisingStage(PipelineStage):
         scheduler ([`SchedulerMixin`]):
             A scheduler to be used in combination with `transformer` to denoise the encoded image latents.
     """
+
+    @property
+    def role_affinity(self) -> RoleType:
+        return RoleType.DENOISER
 
     def __init__(
         self,
