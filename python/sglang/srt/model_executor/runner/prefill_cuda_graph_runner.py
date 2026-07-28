@@ -739,6 +739,18 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         if forward_batch.replace_embeds is not None:
             return False
+        # Mamba state tracking is only wired into the static buffers when
+        # _is_mamba_track_enabled() holds, which notably excludes speculative
+        # decoding. Replaying without those buffers silently skips the track
+        # write while the scheduler still advances the ping-pong cursor, so the
+        # radix cache commits a never-written slot and a later prefix hit
+        # restores a valid but wrong mamba state.
+        if (
+            not self.mamba_track_enabled
+            and forward_batch.mamba_track_mask is not None
+            and bool(forward_batch.mamba_track_mask.any())
+        ):
+            return False
         if self._has_unsupported_mha_prefix(forward_batch):
             return False
         # tc_piecewise captures with ForwardMode.EXTEND and spec_info=None.
