@@ -272,7 +272,13 @@ MOE_A2A_BACKEND_CHOICES = [
     "flashinfer",
     "megamoe",
     "ascend_tp",
+    "nccl_ep",
 ]
+
+
+def _deepep_importable() -> bool:
+    """Whether the deep_ep package is importable (for NCCL EP fallback)."""
+    return importlib.util.find_spec("deep_ep") is not None
 
 MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "cutlass",
@@ -2256,6 +2262,7 @@ class ServerArgs:
             "flashinfer",
             "megamoe",
             "ascend_tp",
+            "nccl_ep",
         ],
         Arg(
             help="Choose the backend for MoE A2A.",
@@ -2339,6 +2346,21 @@ class ServerArgs:
         "Tuned DeepEP config suitable for your own cluster. It can be either a string with JSON content or a file path.",
         NS("exec.moe"),
     ] = None
+    nccl_ep_mode: A[
+        Literal["low_latency", "auto"],
+        "Select the NCCL EP dispatch algorithm. Only `low_latency` (decode) is "
+        "implemented in this PR; `auto` also resolves to low_latency. The "
+        "high-throughput (prefill) path is a follow-up.",
+        NS("exec.moe"),
+    ] = "low_latency"
+    nccl_ep_num_max_dispatch_tokens_per_rank: A[
+        int,
+        "Per-rank dispatch token budget for the NCCL EP group (Group-level "
+        "fixed). Each rank's decode batch must not exceed it or the NCCL EP "
+        "combine assert fires. Mirrors SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK. "
+        "0 = use the backend default (capped at 1024).",
+        NS("exec.moe"),
+    ] = 0
     moe_dense_tp_size: A[
         Optional[int],
         Arg(
@@ -6511,6 +6533,26 @@ class ServerArgs:
         # invoked here at the legacy write slots.
         run_post_process_pass(self, _a2a_fusion_adjustments)
 
+        # NCCL EP capability check + fallback — done EARLY so a fallback to
+        # 'deepep' flows through the deepep-specific blocks (ep_size adjustment,
+        # cuda-graph disable on normal mode) below. Falling back later would
+        # skip those adjustments.
+        if resolved_view(self).moe_a2a_backend == "nccl_ep":
+            from sglang.srt.layers.moe.token_dispatcher.nccl_ep import (
+                is_nccl_ep_available,
+                nccl_ep_capability_reason,
+            )
+
+            if not is_nccl_ep_available():
+                reason = nccl_ep_capability_reason()
+                fallback = "deepep" if _deepep_importable() else "none"
+                logger.warning(
+                    f"NCCL EP MoE requested but unavailable ({reason}); "
+                    f"falling back to moe_a2a_backend='{fallback}'. "
+                    f"Install nccl4py[cu13] on a CUDA13 + NCCL>=2.29 Hopper/Blackwell box."
+                )
+                self.moe_a2a_backend = fallback
+
         a2a_backend = resolved_view(self).moe_a2a_backend
         if self.enable_waterfill:
             self.enforce_shared_experts_fusion = True
@@ -6611,6 +6653,14 @@ class ServerArgs:
                     "must be >= the per-rank MoRI dispatch tokens "
                     "(chunked_prefill_size by default)"
                 )
+
+        if a2a_backend == "nccl_ep":
+            logger.warning(
+                f"NCCL EP MoE is enabled. The expert parallel size is adjusted "
+                f"to be the same as the tensor parallel size[{self.tp_size}]. "
+                f"NCCL EP currently supports the low-latency (decode) path only; "
+                f"prefill falls through to DeepEP normal."
+            )
 
     def _required_mori_dispatch_tokens_per_rank(self) -> int:
         """Max tokens a single rank dispatches through MoRI in one forward."""
