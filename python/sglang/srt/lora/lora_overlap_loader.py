@@ -44,15 +44,26 @@ class LoRAOverlapLoader:
         lora_pipeline_load_status = self._check_overlap_load_status(lora_id)
         if lora_pipeline_load_status == LoRAOverlapLoadStatus.LOADING:
             return False
-        elif lora_pipeline_load_status == LoRAOverlapLoadStatus.NOT_LOADED:
-            res = self._try_start_overlap_load(lora_id, running_loras)
-            if res:
-                logger.debug(f"Loading LoRA adapter {lora_id} asynchronously")
-
-            return False
-        else:
-            assert lora_pipeline_load_status == LoRAOverlapLoadStatus.LOADED
+        elif lora_pipeline_load_status == LoRAOverlapLoadStatus.LOADED:
             return True
+
+        assert lora_pipeline_load_status == LoRAOverlapLoadStatus.NOT_LOADED
+        if not self._try_start_overlap_load(lora_id, running_loras):
+            return False
+        logger.debug(f"Loading LoRA adapter {lora_id} asynchronously")
+
+        # On backends whose staging stream completes synchronously (e.g. Intel
+        # XPU), the load has already finished by the time it starts, so its
+        # event is satisfied immediately. Re-drain and re-check: if the adapter
+        # is now resident, report it LOADED so this request is scheduled in the
+        # current pass. Otherwise the next start (for a sibling adapter) could
+        # evict this freshly-loaded one before it is ever scheduled, livelocking
+        # the batch. On CUDA the copy is genuinely async (query() is False right
+        # after record), so this drains nothing and preserves overlap behavior.
+        self._drain_completed_overlap_loads()
+        return (
+            self._check_overlap_load_status(lora_id) == LoRAOverlapLoadStatus.LOADED
+        )
 
     def _check_overlap_load_status(
         self, lora_id: Optional[str]
@@ -74,7 +85,7 @@ class LoRAOverlapLoader:
             if event.query()
         ]
         for lora_id, event in completed_loads:
-            torch.cuda.current_stream().wait_event(event)
+            self.device_module.current_stream().wait_event(event)
             del self.lora_to_overlap_load_event[lora_id]
 
     def _try_start_overlap_load(
